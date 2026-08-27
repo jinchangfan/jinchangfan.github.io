@@ -241,7 +241,7 @@
 
         <!-- 拖拽上传卡片 (Dropzone) -->
         <div id="dropzone" class="relative group border-2 border-dashed border-slate-300 hover:border-brand-500 rounded-3xl p-8 sm:p-10 text-center bg-white hover:bg-brand-50/20 transition-all duration-200 cursor-pointer shadow-sm">
-          <input type="file" id="upload" accept="image/jpeg,image/png,image/webp,image/bmp,image/gif,image/avif" multiple class="hidden">
+          <input type="file" id="upload" accept="image/*,image/jpeg,image/png,image/webp,image/bmp,image/gif,image/avif" multiple class="hidden">
           
           <div class="flex flex-col items-center space-y-3 pointer-events-none">
             <div class="w-16 h-16 rounded-2xl bg-brand-50 text-brand-600 flex items-center justify-center group-hover:scale-110 group-hover:bg-brand-100 transition-all duration-200">
@@ -448,7 +448,14 @@
     }
 
     // 事件绑定：文件拖拽与选择
-    dropzone.addEventListener('click', () => uploadInput.click());
+    dropzone.addEventListener('click', (e) => {
+      if (e.target === uploadInput) return;
+      uploadInput.click();
+    });
+
+    uploadInput.addEventListener('click', (e) => {
+      e.stopPropagation();
+    });
 
     dropzone.addEventListener('dragover', (e) => {
       e.preventDefault();
@@ -464,23 +471,25 @@
       e.preventDefault();
       dropzone.classList.remove('border-brand-500', 'bg-brand-50/40');
       if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-        handleFiles(e.dataTransfer.files);
+        handleFiles(Array.from(e.dataTransfer.files));
       }
     });
 
     uploadInput.addEventListener('change', (e) => {
       if (e.target.files && e.target.files.length > 0) {
-        handleFiles(e.target.files);
+        const files = Array.from(e.target.files);
         uploadInput.value = ''; // 重置以允许重复选择同一文件
+        handleFiles(files);
       }
     });
 
     // 监听全局 Ctrl+V 粘贴图片
     window.addEventListener('paste', (e) => {
-      const items = (e.clipboardData || e.originalEvent.clipboardData).items;
+      const items = (e.clipboardData || window.clipboardData)?.items;
+      if (!items) return;
       const files = [];
       for (let item of items) {
-        if (item.type.indexOf('image') !== -1) {
+        if (item.type && item.type.indexOf('image') !== -1) {
           const file = item.getAsFile();
           if (file) files.push(file);
         }
@@ -493,15 +502,19 @@
 
     // 文件处理与预览读取
     async function handleFiles(fileList) {
+      const files = Array.from(fileList || []);
+      if (files.length === 0) return;
+
       const newItems = [];
-      for (let i = 0; i < fileList.length; i++) {
-        const file = fileList[i];
-        if (!file.type.startsWith('image/')) {
+      for (let i = 0; i < files.length; i++) {
+        const file = files[i];
+        const isImage = (file.type && file.type.startsWith('image/')) || /\.(jpe?g|png|webp|bmp|gif|avif|jfif|svg|ico)$/i.test(file.name);
+        if (!isImage) {
           showToast(`文件 "${file.name}" 不是有效图片，已跳过`, 'warning');
           continue;
         }
 
-        const id = 'img_' + Date.now() + '_' + Math.random().toString(36).substr(2, 9);
+        const id = 'img_' + Date.now() + '_' + Math.random().toString(36).substr(2, 9) + '_' + i;
         const previewUrl = URL.createObjectURL(file);
 
         // 获取原图分辨率
@@ -521,6 +534,8 @@
           status: 'pending' // pending, processing, done, error
         });
       }
+
+      if (newItems.length === 0) return;
 
       state.files = [...state.files, ...newItems];
       renderImageList();
@@ -830,6 +845,8 @@
           let outputMime = item.file.type || 'image/jpeg';
           if (state.format !== 'original') {
             outputMime = state.format;
+          } else if (!outputMime.startsWith('image/')) {
+            outputMime = 'image/jpeg';
           }
 
           canvas.toBlob((blob) => {
