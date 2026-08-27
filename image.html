@@ -1,259 +1,976 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="zh-CN">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>多图片上传、压缩与下载</title>
+  <title>智能图片批量压缩与格式转换工具 - 纯本地安全处理</title>
+  <meta name="description" content="专业级在线图片压缩与格式转换工具，支持批量上传、智能无损/有损压缩、尺寸调整、WebP转换和一键打包下载，纯本地浏览器运行，保护隐私。">
+  
+  <!-- Tailwind CSS CDN -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>
+    tailwind.config = {
+      darkMode: 'class',
+      theme: {
+        extend: {
+          colors: {
+            brand: {
+              50: '#eef2ff',
+              100: '#e0e7ff',
+              200: '#c7d2fe',
+              300: '#a5b4fc',
+              400: '#818cf8',
+              500: '#6366f1',
+              600: '#4f46e5',
+              700: '#4338ca',
+              800: '#3730a3',
+              900: '#312e81',
+            }
+          },
+          animation: {
+            'pulse-subtle': 'pulse 3s cubic-bezier(0.4, 0, 0.6, 1) infinite',
+          }
+        }
+      }
+    }
+  </script>
+  <!-- JSZip CDN for batch zip download -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+
   <style>
-      body {
-          font-family: Arial, sans-serif;
-          display: flex;
-          flex-direction: column;
-          align-items: center;
-          justify-content: center;
-          height: 100vh;
-          margin: 0;
-          background-color: #f0f0f0;
-      }
-
-      .container {
-          text-align: center;
-          background: white;
-          padding: 16px 64px;
-          border-radius: 10px;
-          box-shadow: 0 0 10px rgba(0, 0, 0, 0.1);
-      }
-
-      input[type="file"], select {
-          margin-bottom: 20px;
-      }
-
-      /* 按钮样式优化 */
-      button {
-          margin-top: 20px;
-          padding: 10px 20px;
-          font-size: 16px;
-          cursor: pointer;
-          background-color: #4caf50; /* 添加背景色 */
-          color: white; /* 文字颜色 */
-          border: none; /* 去掉边框 */
-          border-radius: 5px; /* 添加圆角 */
-          transition: background-color 0.3s ease; /* 添加过渡效果 */
-      }
-
-      button:hover {
-          background-color: #45a049; /* 悬停时改变背景色 */
-      }
-
-      .progress-container {
-          margin-top: 20px;
-      }
-
-      /* 进度条样式优化 */
-      .progress-bar {
-          width: 0%;
-          height: 20px;
-          background-color: #4caf50; /* 与按钮背景色一致 */
-          text-align: center;
-          line-height: 20px;
-          color: white;
-          border-radius: 5px; /* 添加圆角 */
-          transition: width 0.3s ease; /* 添加过渡效果 */
-      }
-
-      .message-box {
-          position: fixed;
-          top: -100px; /* 初始位置在视口上方 */
-          left: 50%;
-          transform: translate(-50%);
-          padding: 20px;
-          background-color: #75c7b9;
-          color: #fff;
-          border: 1px solid #ccc;
-          box-shadow: 0 0 10px rgba(0, 0, 0, 0.1);
-          border-radius: 20px;
-          z-index: 1000;
-          opacity: 0; /* 初始透明度为0 */
-          visibility: hidden; /* 初始不可见 */
-          transition: opacity 0.5s ease, visibility 0.5s ease, top 0.5s ease;
-      }
-      .message-box.show {
-          top: 10%;
-          opacity: 1; /* 显示时透明度为1 */
-          visibility: visible; /* 显示时可见 */
-      }
+    /* 自定义滚动条 */
+    ::-webkit-scrollbar {
+      width: 6px;
+      height: 6px;
+    }
+    ::-webkit-scrollbar-track {
+      background: #f1f5f9;
+      border-radius: 9999px;
+    }
+    ::-webkit-scrollbar-thumb {
+      background: #cbd5e1;
+      border-radius: 9999px;
+    }
+    ::-webkit-scrollbar-thumb:hover {
+      background: #94a3b8;
+    }
+    /* 玻璃拟态效果 */
+    .glass-effect {
+      background: rgba(255, 255, 255, 0.85);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+    }
   </style>
 </head>
-<body>
-<div class="container">
-  <h1>多图片上传、压缩与下载</h1>
-  <input type="file" id="upload" accept="image/*" multiple>
-  <div>
-    <label for="width">宽度（px）:</label>
-    <input type="number" id="width" value="">
-  </div>
-  <div>
-    <label for="height">高度（px）:</label>
-    <input type="number" id="height" value="">
-  </div>
-  <div style="margin-top: 12px">
-    <label>
-<!--      使用原图分辨率:<input type="checkbox" id="use-original-resolution">-->
-    </label>
-  </div>
-  <select id="quality-select">
-    <option value="1">画质: 100%</option>
-    <option value="0.9" selected>画质: 90%</option>
-    <option value="0.8">画质: 80%</option>
-    <option value="0.7">画质: 70%</option>
-    <option value="0.6">画质: 60%</option>
-    <option value="0.5">画质: 50%</option>
-    <option value="0.4">画质: 40%</option>
-    <option value="0.3">画质: 30%</option>
-    <option value="0.2">画质: 20%</option>
-    <option value="0.1">画质: 10%</option>
-  </select>
-  <input type="checkbox" id="use-original-resolution">
-  <button id="compress-and-download">压缩并下载</button>
-  <div class="progress-container" id="progress-container">
-    <div class="progress-bar" id="progress-bar">0%</div>
-  </div>
-</div>
+<body class="bg-slate-50 text-slate-800 font-sans min-h-screen flex flex-col selection:bg-brand-500 selection:text-white">
 
-<div id="messageBox" class="message-box" >
-  所有图片已压缩并下载
-</div>
+  <!-- 顶部导航栏 -->
+  <header class="sticky top-0 z-40 bg-white/90 backdrop-blur-md border-b border-slate-200 shadow-sm transition-all duration-200">
+    <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between">
+      <div class="flex items-center space-x-3">
+        <div class="w-10 h-10 rounded-xl bg-gradient-to-tr from-brand-600 to-indigo-400 flex items-center justify-center text-white shadow-md shadow-brand-500/20">
+          <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16l4.586-4.586a2 2 0 012.828 0L16 16m-2-2l1.586-1.586a2 2 0 012.828 0L20 14m-6-6h.01M6 20h12a2 2 0 002-2V6a2 2 0 00-2-2H6a2 2 0 00-2 2v12a2 2 0 002 2z"></path>
+          </svg>
+        </div>
+        <div>
+          <h1 class="font-bold text-lg text-slate-900 leading-tight">ImageCompress Pro</h1>
+          <p class="text-xs text-slate-500 hidden sm:block">多图片批量压缩与格式转换</p>
+        </div>
+      </div>
 
-<script>
-  document.getElementById('compress-and-download').addEventListener('click', async () => {
-    const input = document.getElementById('upload');
-    const widthInput = document.getElementById('width');
-    const heightInput = document.getElementById('height');
-    const qualitySelect = document.getElementById('quality-select');
-    const useOriginalResolutionCheckbox = document.getElementById('use-original-resolution');
-    const selectedQuality = parseFloat(qualitySelect.value);
-    const width = widthInput.value === "" ? 0 : parseInt(widthInput.value, 10);
-    const height = heightInput.value === "" ? 0 : parseInt(heightInput.value, 10);
-    const useOriginalResolution = useOriginalResolutionCheckbox.checked;
+      <div class="flex items-center space-x-2 sm:space-x-4">
+        <div class="inline-flex items-center px-2.5 py-1 rounded-full text-xs font-medium bg-emerald-50 text-emerald-700 border border-emerald-200/80">
+          <svg class="w-3.5 h-3.5 mr-1 text-emerald-500" fill="currentColor" viewBox="0 0 20 20">
+            <path fill-rule="evenodd" d="M2.166 4.999A11.954 11.954 0 0010 1.944 11.954 11.954 0 0017.834 5c.11.65.166 1.32.166 2.001 0 5.225-3.34 9.67-8 11.317C5.34 16.67 2 12.225 2 7c0-.682.057-1.35.166-2.001zm11.541 3.708a1 1 0 00-1.414-1.414L9 10.586 7.707 9.293a1 1 0 00-1.414 1.414l2 2a1 1 0 001.414 0l4-4z" clip-rule="evenodd"></path>
+          </svg>
+          本地纯前端运行 · 保护隐私
+        </div>
+        <a href="index.html" class="inline-flex items-center text-xs font-medium text-slate-500 hover:text-brand-600 transition-colors py-1.5 px-3 rounded-lg hover:bg-slate-100">
+          <svg class="w-4 h-4 mr-1" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M7 21a4 4 0 01-4-4V5a2 2 0 012-2h4a2 2 0 012 2v12a4 4 0 01-4 4zm0 0h12a2 2 0 002-2v-4a2 2 0 00-2-2h-2.343M11 7.343l1.657-1.657a2 2 0 012.828 0l2.829 2.829a2 2 0 010 2.828l-8.486 8.485M7 17h.01"></path>
+          </svg>
+          地铁配色
+        </a>
+      </div>
+    </div>
+  </header>
 
-    if (!input.files || input.files.length === 0) {
-      alert('请先选择一张或多张图片');
-      return;
+  <!-- 主体内容 -->
+  <main class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 flex-1 w-full">
+    <div class="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
+
+      <!-- 左侧：参数控制面板 -->
+      <section class="lg:col-span-4 bg-white rounded-2xl p-6 shadow-sm border border-slate-200/80 space-y-6 lg:sticky lg:top-24">
+        <div class="flex items-center justify-between border-b border-slate-100 pb-4">
+          <div class="flex items-center space-x-2">
+            <div class="p-1.5 bg-brand-50 text-brand-600 rounded-lg">
+              <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 6V4m0 2a2 2 0 100 4m0-4a2 2 0 110 4m-6 8a2 2 0 100-4m0 4a2 2 0 110-4m0 4v2m0-6V4m6 6v10m6-2a2 2 0 100-4m0 4a2 2 0 110-4m0 4v2m0-6V4"></path>
+              </svg>
+            </div>
+            <h2 class="font-semibold text-slate-800 text-base">压缩配置参数</h2>
+          </div>
+          <button id="reset-params-btn" class="text-xs text-slate-400 hover:text-brand-600 transition-colors">恢复默认</button>
+        </div>
+
+        <!-- 1. 画质调节 -->
+        <div class="space-y-3">
+          <div class="flex justify-between items-center">
+            <label for="quality-range" class="text-sm font-medium text-slate-700 flex items-center">
+              <span>压缩质量 (Quality)</span>
+            </label>
+            <span id="quality-val-badge" class="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-brand-50 text-brand-700 border border-brand-200/60">
+              85%
+            </span>
+          </div>
+          <input type="range" id="quality-range" min="5" max="100" value="85" step="1"
+            class="w-full h-2 bg-slate-200 rounded-lg appearance-none cursor-pointer accent-brand-600 focus:outline-none">
+          
+          <!-- 快捷画质预设 -->
+          <div class="grid grid-cols-4 gap-1.5 pt-1">
+            <button type="button" data-quality="95" class="quality-preset-btn text-xs py-1 px-2 rounded-md border border-slate-200 text-slate-600 hover:border-brand-500 hover:text-brand-600 hover:bg-brand-50/50 transition-all text-center">95% 高保真</button>
+            <button type="button" data-quality="85" class="quality-preset-btn text-xs py-1 px-2 rounded-md border border-brand-500 bg-brand-50 text-brand-600 font-medium transition-all text-center">85% 推荐</button>
+            <button type="button" data-quality="65" class="quality-preset-btn text-xs py-1 px-2 rounded-md border border-slate-200 text-slate-600 hover:border-brand-500 hover:text-brand-600 hover:bg-brand-50/50 transition-all text-center">65% 均衡</button>
+            <button type="button" data-quality="40" class="quality-preset-btn text-xs py-1 px-2 rounded-md border border-slate-200 text-slate-600 hover:border-brand-500 hover:text-brand-600 hover:bg-brand-50/50 transition-all text-center">40% 极小</button>
+          </div>
+          <p class="text-xs text-slate-400">推荐 80%~90%，可在画质与文件大小间取得最佳平衡。</p>
+        </div>
+
+        <!-- 2. 分辨率与尺寸模式 -->
+        <div class="space-y-3 pt-2 border-t border-slate-100">
+          <label class="text-sm font-medium text-slate-700 block">尺寸调整模式</label>
+          <div class="grid grid-cols-3 gap-2 p-1 bg-slate-100/80 rounded-xl">
+            <button type="button" id="mode-original" class="mode-tab-btn py-1.5 text-xs font-medium rounded-lg transition-all shadow-sm bg-white text-slate-900">
+              保持原尺寸
+            </button>
+            <button type="button" id="mode-custom" class="mode-tab-btn py-1.5 text-xs font-medium rounded-lg text-slate-600 hover:text-slate-900 transition-all">
+              指定宽高
+            </button>
+            <button type="button" id="mode-scale" class="mode-tab-btn py-1.5 text-xs font-medium rounded-lg text-slate-600 hover:text-slate-900 transition-all">
+              百分比缩放
+            </button>
+          </div>
+
+          <!-- 自定义宽高面板 (默认隐藏) -->
+          <div id="custom-size-panel" class="hidden space-y-3 p-3.5 bg-slate-50 rounded-xl border border-slate-200/70 animate-fadeIn">
+            <div class="grid grid-cols-2 gap-3">
+              <div>
+                <label for="custom-width" class="text-xs text-slate-500 mb-1 block">指定宽度 (px)</label>
+                <input type="number" id="custom-width" placeholder="如 1920 (留空自适应)" min="1"
+                  class="w-full text-xs px-3 py-2 bg-white border border-slate-200 rounded-lg focus:ring-2 focus:ring-brand-500/20 focus:border-brand-500 outline-none">
+              </div>
+              <div>
+                <label for="custom-height" class="text-xs text-slate-500 mb-1 block">指定高度 (px)</label>
+                <input type="number" id="custom-height" placeholder="如 1080 (留空自适应)" min="1"
+                  class="w-full text-xs px-3 py-2 bg-white border border-slate-200 rounded-lg focus:ring-2 focus:ring-brand-500/20 focus:border-brand-500 outline-none">
+              </div>
+            </div>
+            <label class="flex items-center text-xs text-slate-600 cursor-pointer select-none space-x-2">
+              <input type="checkbox" id="keep-ratio" checked class="rounded border-slate-300 text-brand-600 focus:ring-brand-500">
+              <span>保持原始纵横比 (防止拉伸变形)</span>
+            </label>
+          </div>
+
+          <!-- 等比例缩放面板 (默认隐藏) -->
+          <div id="scale-size-panel" class="hidden space-y-2 p-3.5 bg-slate-50 rounded-xl border border-slate-200/70">
+            <div class="flex justify-between items-center">
+              <span class="text-xs text-slate-600">缩放比例</span>
+              <span id="scale-val-badge" class="text-xs font-semibold text-brand-600">75%</span>
+            </div>
+            <input type="range" id="scale-range" min="10" max="150" value="75" step="5"
+              class="w-full h-2 bg-slate-200 rounded-lg appearance-none cursor-pointer accent-brand-600">
+            <div class="flex justify-between text-[10px] text-slate-400">
+              <span>10% (超小)</span>
+              <span>50%</span>
+              <span>100% (不变)</span>
+              <span>150%</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- 3. 输出格式转换 -->
+        <div class="space-y-3 pt-2 border-t border-slate-100">
+          <label for="format-select" class="text-sm font-medium text-slate-700 block">输出格式</label>
+          <div class="relative">
+            <select id="format-select" class="w-full text-sm px-3 py-2.5 bg-slate-50 border border-slate-200 rounded-xl focus:ring-2 focus:ring-brand-500/20 focus:border-brand-500 outline-none appearance-none cursor-pointer">
+              <option value="original">保持原格式 (推荐)</option>
+              <option value="image/webp">转换为 WebP (极高压缩率, 现代化格式)</option>
+              <option value="image/jpeg">转换为 JPEG / JPG (兼容性好)</option>
+              <option value="image/png">转换为 PNG (保留透明通道)</option>
+            </select>
+            <div class="pointer-events-none absolute inset-y-0 right-0 flex items-center px-3 text-slate-400">
+              <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7"></path>
+              </svg>
+            </div>
+          </div>
+        </div>
+
+        <!-- 4. 重命名选项 -->
+        <div class="space-y-2 pt-2 border-t border-slate-100">
+          <label class="text-sm font-medium text-slate-700 block">文件名后缀规则</label>
+          <div class="flex items-center space-x-2">
+            <input type="text" id="file-suffix" value="_min" placeholder="如 _min (留空则同名)"
+              class="w-full text-xs px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl focus:ring-2 focus:ring-brand-500/20 focus:border-brand-500 outline-none">
+          </div>
+          <p class="text-[11px] text-slate-400">输出文件名示例: <span id="filename-preview" class="text-brand-600 font-mono">photo_min.jpg</span></p>
+        </div>
+
+        <!-- 批量操作主按钮 -->
+        <div class="pt-4 border-t border-slate-100 space-y-2.5">
+          <button id="start-compress-btn" disabled
+            class="w-full py-3 px-4 rounded-xl bg-gradient-to-r from-brand-600 to-indigo-600 text-white font-medium shadow-md shadow-brand-500/25 hover:from-brand-700 hover:to-indigo-700 active:scale-[0.99] transition-all flex items-center justify-center space-x-2 disabled:opacity-40 disabled:cursor-not-allowed disabled:shadow-none disabled:active:scale-100">
+            <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 10V3L4 14h7v7l9-11h-7z"></path>
+            </svg>
+            <span id="compress-btn-text">开始批量压缩</span>
+          </button>
+
+          <button id="batch-download-zip-btn" class="hidden w-full py-2.5 px-4 rounded-xl bg-emerald-600 text-white font-medium shadow-sm hover:bg-emerald-700 active:scale-[0.99] transition-all flex items-center justify-center space-x-2">
+            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"></path>
+            </svg>
+            <span>一键打包下载全部 (ZIP)</span>
+          </button>
+        </div>
+      </section>
+
+      <!-- 右侧：上传与图片列表区域 -->
+      <section class="lg:col-span-8 space-y-6">
+
+        <!-- 拖拽上传卡片 (Dropzone) -->
+        <div id="dropzone" class="relative group border-2 border-dashed border-slate-300 hover:border-brand-500 rounded-3xl p-8 sm:p-10 text-center bg-white hover:bg-brand-50/20 transition-all duration-200 cursor-pointer shadow-sm">
+          <input type="file" id="upload" accept="image/jpeg,image/png,image/webp,image/bmp,image/gif,image/avif" multiple class="hidden">
+          
+          <div class="flex flex-col items-center space-y-3 pointer-events-none">
+            <div class="w-16 h-16 rounded-2xl bg-brand-50 text-brand-600 flex items-center justify-center group-hover:scale-110 group-hover:bg-brand-100 transition-all duration-200">
+              <svg class="w-8 h-8" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" d="M7 16a4 4 0 01-.88-7.903A5 5 0 1115.9 6L16 6a5 5 0 011 9.9M15 13l-3-3m0 0l-3 3m3-3v12"></path>
+              </svg>
+            </div>
+            <div class="space-y-1">
+              <p class="text-base font-semibold text-slate-800">
+                点击选择图片，或将图片拖拽至此区域
+              </p>
+              <p class="text-xs text-slate-400">
+                支持 JPG、PNG、WebP、BMP、GIF 等多图批量上传 · 支持 <kbd class="px-1.5 py-0.5 bg-slate-100 rounded text-slate-600 border border-slate-200">Ctrl + V</kbd> 粘贴
+              </p>
+            </div>
+          </div>
+        </div>
+
+        <!-- 统计信息与快捷栏 (有图片时展示) -->
+        <div id="stats-container" class="hidden bg-white p-4 sm:p-5 rounded-2xl border border-slate-200 shadow-sm flex flex-wrap items-center justify-between gap-4">
+          <div class="flex items-center space-x-4 sm:space-x-6 text-sm">
+            <div>
+              <span class="text-xs text-slate-400 block">已选文件</span>
+              <span id="stat-count" class="font-bold text-slate-800 text-base">0 张</span>
+            </div>
+            <div class="w-px h-8 bg-slate-200"></div>
+            <div>
+              <span class="text-xs text-slate-400 block">原始总大小</span>
+              <span id="stat-orig-size" class="font-semibold text-slate-700">0 MB</span>
+            </div>
+            <div class="w-px h-8 bg-slate-200"></div>
+            <div>
+              <span class="text-xs text-slate-400 block">压缩后总大小</span>
+              <span id="stat-comp-size" class="font-semibold text-emerald-600">--</span>
+            </div>
+            <div id="stat-savings-container" class="hidden">
+              <span class="text-xs text-slate-400 block">总体节省</span>
+              <span id="stat-savings-badge" class="inline-flex items-center px-2 py-0.5 rounded text-xs font-semibold bg-emerald-100 text-emerald-800">
+                -0%
+              </span>
+            </div>
+          </div>
+
+          <div class="flex items-center space-x-2">
+            <button id="clear-all-btn" class="px-3 py-1.5 text-xs text-rose-600 hover:bg-rose-50 rounded-lg transition-colors border border-rose-200/80 flex items-center space-x-1">
+              <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16"></path>
+              </svg>
+              <span>清空全部</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- 全局进度条 (处理中显示) -->
+        <div id="global-progress-card" class="hidden bg-white p-4 rounded-2xl border border-slate-200 shadow-sm space-y-2">
+          <div class="flex justify-between items-center text-xs">
+            <span id="global-progress-status" class="font-medium text-slate-700">正在处理图片 (0/0)...</span>
+            <span id="global-progress-percent" class="font-bold text-brand-600">0%</span>
+          </div>
+          <div class="w-full bg-slate-100 rounded-full h-2.5 overflow-hidden">
+            <div id="global-progress-bar" class="bg-gradient-to-r from-brand-500 to-indigo-600 h-2.5 rounded-full transition-all duration-300" style="width: 0%"></div>
+          </div>
+        </div>
+
+        <!-- 图片列表 -->
+        <div id="image-list" class="space-y-3">
+          <!-- 动态生成的图片条目将插入此处 -->
+        </div>
+
+        <!-- 空状态提示 (默认展示) -->
+        <div id="empty-state" class="py-16 text-center space-y-3 bg-white/60 border border-slate-200/60 rounded-3xl">
+          <div class="w-12 h-12 rounded-full bg-slate-100 text-slate-400 mx-auto flex items-center justify-center">
+            <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16l4.586-4.586a2 2 0 012.828 0L16 16m-2-2l1.586-1.586a2 2 0 012.828 0L20 14m-6-6h.01M6 20h12a2 2 0 002-2V6a2 2 0 00-2-2H6a2 2 0 00-2 2v12a2 2 0 002 2z"></path>
+            </svg>
+          </div>
+          <p class="text-sm font-medium text-slate-500">暂无待处理图片</p>
+          <p class="text-xs text-slate-400">请先在上方上传或拖入需要压缩的图片</p>
+        </div>
+
+      </section>
+
+    </div>
+  </main>
+
+  <!-- 底部页脚 -->
+  <footer class="mt-auto py-6 border-t border-slate-200 bg-white text-center text-xs text-slate-400">
+    <div class="max-w-7xl mx-auto px-4">
+      <p>ImageCompress Pro &copy; 纯前端本地高效压缩 · 数据不经过服务端 · 保障隐私与安全</p>
+    </div>
+  </footer>
+
+  <!-- 现代化 Toast 消息容器 -->
+  <div id="toast-container" class="fixed top-5 right-5 z-50 flex flex-col space-y-2 pointer-events-none max-w-sm w-full"></div>
+
+  <!-- JavaScript 核心逻辑 -->
+  <script>
+    // 状态管理
+    const state = {
+      files: [], // { id, file, originalSize, width, height, previewUrl, compressedBlob, compressedSize, compressedWidth, compressedHeight, status: 'pending'|'processing'|'done'|'error' }
+      mode: 'original', // 'original' | 'custom' | 'scale'
+      quality: 0.85,
+      scale: 0.75,
+      customWidth: 0,
+      customHeight: 0,
+      keepRatio: true,
+      format: 'original',
+      suffix: '_min',
+      isProcessing: false
+    };
+
+    // DOM 元素引用
+    const dropzone = document.getElementById('dropzone');
+    const uploadInput = document.getElementById('upload');
+    const imageList = document.getElementById('image-list');
+    const emptyState = document.getElementById('empty-state');
+    const statsContainer = document.getElementById('stats-container');
+    const statCount = document.getElementById('stat-count');
+    const statOrigSize = document.getElementById('stat-orig-size');
+    const statCompSize = document.getElementById('stat-comp-size');
+    const statSavingsContainer = document.getElementById('stat-savings-container');
+    const statSavingsBadge = document.getElementById('stat-savings-badge');
+    const startCompressBtn = document.getElementById('start-compress-btn');
+    const compressBtnText = document.getElementById('compress-btn-text');
+    const batchDownloadZipBtn = document.getElementById('batch-download-zip-btn');
+    const clearAllBtn = document.getElementById('clear-all-btn');
+    const resetParamsBtn = document.getElementById('reset-params-btn');
+
+    // 参数控件
+    const qualityRange = document.getElementById('quality-range');
+    const qualityValBadge = document.getElementById('quality-val-badge');
+    const qualityPresetBtns = document.querySelectorAll('.quality-preset-btn');
+    const modeOriginalBtn = document.getElementById('mode-original');
+    const modeCustomBtn = document.getElementById('mode-custom');
+    const modeScaleBtn = document.getElementById('mode-scale');
+    const customSizePanel = document.getElementById('custom-size-panel');
+    const scaleSizePanel = document.getElementById('scale-size-panel');
+    const customWidthInput = document.getElementById('custom-width');
+    const customHeightInput = document.getElementById('custom-height');
+    const keepRatioInput = document.getElementById('keep-ratio');
+    const scaleRange = document.getElementById('scale-range');
+    const scaleValBadge = document.getElementById('scale-val-badge');
+    const formatSelect = document.getElementById('format-select');
+    const fileSuffixInput = document.getElementById('file-suffix');
+    const filenamePreview = document.getElementById('filename-preview');
+
+    // 全局进度
+    const globalProgressCard = document.getElementById('global-progress-card');
+    const globalProgressBar = document.getElementById('global-progress-bar');
+    const globalProgressPercent = document.getElementById('global-progress-percent');
+    const globalProgressStatus = document.getElementById('global-progress-status');
+
+    // 工具函数：格式化字节大小
+    function formatBytes(bytes, decimals = 2) {
+      if (!bytes || bytes === 0) return '0 B';
+      const k = 1024;
+      const dm = decimals < 0 ? 0 : decimals;
+      const sizes = ['B', 'KB', 'MB', 'GB'];
+      const i = Math.floor(Math.log(bytes) / Math.log(k));
+      return parseFloat((bytes / Math.pow(k, i)).toFixed(dm)) + ' ' + sizes[i];
     }
-    if (isNaN(width) || isNaN(height) || width < 0 || height < 0) {
-      alert('请输入有效的宽度和高度');
-      return;
+
+    // 工具函数：Toast 消息通知
+    function showToast(message, type = 'info', duration = 3000) {
+      const container = document.getElementById('toast-container');
+      const toast = document.createElement('div');
+      
+      const typeStyles = {
+        success: 'bg-emerald-600 text-white border-emerald-700',
+        error: 'bg-rose-600 text-white border-rose-700',
+        info: 'bg-slate-800 text-white border-slate-900',
+        warning: 'bg-amber-600 text-white border-amber-700'
+      };
+
+      const icons = {
+        success: `<svg class="w-5 h-5 mr-2 text-emerald-200" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7"></path></svg>`,
+        error: `<svg class="w-5 h-5 mr-2 text-rose-200" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path></svg>`,
+        info: `<svg class="w-5 h-5 mr-2 text-indigo-200" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z"></path></svg>`,
+        warning: `<svg class="w-5 h-5 mr-2 text-amber-200" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z"></path></svg>`
+      };
+
+      toast.className = `pointer-events-auto flex items-center p-3.5 rounded-xl shadow-lg border text-sm font-medium transition-all duration-300 transform translate-y-2 opacity-0 ${typeStyles[type] || typeStyles.info}`;
+      toast.innerHTML = `
+        <div class="flex items-center flex-1">
+          ${icons[type] || icons.info}
+          <span>${message}</span>
+        </div>
+      `;
+
+      container.appendChild(toast);
+      
+      // 触发进入动画
+      setTimeout(() => {
+        toast.classList.remove('translate-y-2', 'opacity-0');
+      }, 10);
+
+      // 定时退出
+      setTimeout(() => {
+        toast.classList.add('opacity-0', 'translate-y-2');
+        setTimeout(() => {
+          if (toast.parentNode) toast.parentNode.removeChild(toast);
+        }, 300);
+      }, duration);
     }
-    let flag = false;
-    for (let i = 0; i < input.files.length; i++) {
-      if (checkDotCount(input.files[i].name)) {
-        flag = true;
+
+    // 事件绑定：文件拖拽与选择
+    dropzone.addEventListener('click', () => uploadInput.click());
+
+    dropzone.addEventListener('dragover', (e) => {
+      e.preventDefault();
+      dropzone.classList.add('border-brand-500', 'bg-brand-50/40');
+    });
+
+    dropzone.addEventListener('dragleave', (e) => {
+      e.preventDefault();
+      dropzone.classList.remove('border-brand-500', 'bg-brand-50/40');
+    });
+
+    dropzone.addEventListener('drop', (e) => {
+      e.preventDefault();
+      dropzone.classList.remove('border-brand-500', 'bg-brand-50/40');
+      if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+        handleFiles(e.dataTransfer.files);
       }
+    });
+
+    uploadInput.addEventListener('change', (e) => {
+      if (e.target.files && e.target.files.length > 0) {
+        handleFiles(e.target.files);
+        uploadInput.value = ''; // 重置以允许重复选择同一文件
+      }
+    });
+
+    // 监听全局 Ctrl+V 粘贴图片
+    window.addEventListener('paste', (e) => {
+      const items = (e.clipboardData || e.originalEvent.clipboardData).items;
+      const files = [];
+      for (let item of items) {
+        if (item.type.indexOf('image') !== -1) {
+          const file = item.getAsFile();
+          if (file) files.push(file);
+        }
+      }
+      if (files.length > 0) {
+        handleFiles(files);
+        showToast(`已从剪贴板粘贴 ${files.length} 张图片`, 'info');
+      }
+    });
+
+    // 文件处理与预览读取
+    async function handleFiles(fileList) {
+      const newItems = [];
+      for (let i = 0; i < fileList.length; i++) {
+        const file = fileList[i];
+        if (!file.type.startsWith('image/')) {
+          showToast(`文件 "${file.name}" 不是有效图片，已跳过`, 'warning');
+          continue;
+        }
+
+        const id = 'img_' + Date.now() + '_' + Math.random().toString(36).substr(2, 9);
+        const previewUrl = URL.createObjectURL(file);
+
+        // 获取原图分辨率
+        const dimensions = await getImageDimensions(previewUrl);
+
+        newItems.push({
+          id,
+          file,
+          originalSize: file.size,
+          width: dimensions.width,
+          height: dimensions.height,
+          previewUrl,
+          compressedBlob: null,
+          compressedSize: 0,
+          compressedWidth: 0,
+          compressedHeight: 0,
+          status: 'pending' // pending, processing, done, error
+        });
+      }
+
+      state.files = [...state.files, ...newItems];
+      renderImageList();
+      updateStats();
+      showToast(`成功添加 ${newItems.length} 张图片`, 'success');
     }
-    if (flag) {
-      alert("有文件名的点数量超过1个，不符合要求，不能下载！");
-      return;
-    }
 
-    const files = input.files;
-    const totalFiles = files.length;
-    let processedFiles = 0;
-    const progressBar = document.getElementById('progress-bar');
-
-    const processFile = (file, width, height, quality, useOriginalRes) => {
-      return new Promise((resolve, reject) => {
-        const reader = new FileReader();
-
-        reader.onload = async (event) => {
-          const img = new Image();
-          img.src = event.target.result;
-          img.onload = async () => {
-            const canvas = document.createElement('canvas');
-            const ctx = canvas.getContext('2d');
-
-            // 设置新的宽高为原图的90%（此处根据quality动态调整，但示例中仍用90%缩放，仅在toBlob时调整质量）
-            let newWidth = width ? width: img.width * quality;
-            let newHeight = height ? height: img.height * quality;
-            if (useOriginalRes) {
-              newWidth = img.width;
-              newHeight = img.height;
-            }
-            canvas.width = newWidth;
-            canvas.height = newHeight;
-
-            // 绘制压缩后的图片
-            ctx.drawImage(img, 0, 0, newWidth, newHeight);
-
-
-            // 转换为Blob对象，并设置质量
-            canvas.toBlob((blob) => {
-              // 创建一个下载链接并模拟点击
-              const url = URL.createObjectURL(blob);
-              const a = document.createElement('a');
-              a.href = url;
-              a.download = `${file.name.split('.')[0]}.${file.name.split('.')[1]}`;
-              // a.download = `${file.name.split('.')[0]}_compressed.${file.name.split('.')[1]}`;
-              a.style.display = 'none';
-              document.body.appendChild(a);
-              a.click();
-
-              // 清理资源
-              document.body.removeChild(a);
-              URL.revokeObjectURL(url);
-
-              resolve();
-            }, file.type, quality); // 使用selectedQuality作为质量因子
-          };
-        };
-
-        reader.onerror = (error) => {
-          reject(error);
-        };
-
-        reader.readAsDataURL(file);
+    function getImageDimensions(url) {
+      return new Promise((resolve) => {
+        const img = new Image();
+        img.onload = () => resolve({ width: img.naturalWidth, height: img.naturalHeight });
+        img.onerror = () => resolve({ width: 0, height: 0 });
+        img.src = url;
       });
-    };
-
-    const processFiles = async () => {
-      for (let i = 0; i < totalFiles; i++) {
-        await processFile(files[i], width, height, selectedQuality, useOriginalResolution);
-        processedFiles++;
-        updateProgressBar();
-      }
-      // 调用函数显示消息框，5秒后隐藏
-      showMessage('所有图片已压缩并下载', 3000);
-    };
-
-    const updateProgressBar = () => {
-      const progress = Math.round((processedFiles / totalFiles) * 100);
-      progressBar.style.width = `${progress}%`;
-      progressBar.textContent = `${progress}%`;
-    };
-
-    processFiles();
-  });
-
-  function showMessage(message, duration) {
-    var messageBox = document.getElementById('messageBox');
-    messageBox.innerHTML = message;
-    messageBox.style.display = 'block'; // 确保元素是可见的（虽然初始时透明度为0且不可见）
-
-    // 添加show类以触发渐变和弹出效果
-    messageBox.classList.add('show');
-
-    // 设置定时器在指定时间后移除show类，开始隐藏消息框的过渡效果
-    setTimeout(function() {
-      messageBox.classList.remove('show');
-    }, duration);
-  }
-
-  function checkDotCount(str) {
-    const dotCount = str.split('.').length - 1;
-    if (dotCount > 1) {
-      return true;
     }
-    return false;
-  }
-</script>
+
+    // 渲染图片列表
+    function renderImageList() {
+      if (state.files.length === 0) {
+        emptyState.classList.remove('hidden');
+        statsContainer.classList.add('hidden');
+        batchDownloadZipBtn.classList.add('hidden');
+        startCompressBtn.disabled = true;
+        imageList.innerHTML = '';
+        return;
+      }
+
+      emptyState.classList.add('hidden');
+      statsContainer.classList.remove('hidden');
+      startCompressBtn.disabled = state.isProcessing;
+
+      // 检查是否有完成压缩的文件
+      const doneCount = state.files.filter(f => f.status === 'done').length;
+      if (doneCount > 0) {
+        batchDownloadZipBtn.classList.remove('hidden');
+      } else {
+        batchDownloadZipBtn.classList.add('hidden');
+      }
+
+      imageList.innerHTML = state.files.map((item, index) => {
+        let statusBadge = '';
+        let resultInfo = '';
+        let downloadBtn = '';
+
+        if (item.status === 'pending') {
+          statusBadge = `<span class="px-2 py-0.5 text-[11px] font-medium bg-slate-100 text-slate-600 rounded-md">待压缩</span>`;
+        } else if (item.status === 'processing') {
+          statusBadge = `<span class="px-2 py-0.5 text-[11px] font-medium bg-amber-50 text-amber-600 border border-amber-200 rounded-md animate-pulse">处理中...</span>`;
+        } else if (item.status === 'done') {
+          const savings = Math.round((1 - item.compressedSize / item.originalSize) * 100);
+          const savingsColor = savings >= 0 ? 'bg-emerald-50 text-emerald-700 border-emerald-200' : 'bg-rose-50 text-rose-700 border-rose-200';
+          const savingsText = savings >= 0 ? `-${savings}%` : `+${Math.abs(savings)}%`;
+          
+          statusBadge = `<span class="px-2 py-0.5 text-[11px] font-bold ${savingsColor} border rounded-md">${savingsText}</span>`;
+          resultInfo = `
+            <div class="text-xs text-slate-500 flex flex-wrap items-center gap-x-3 gap-y-1">
+              <span>压缩后: <strong class="text-slate-800">${formatBytes(item.compressedSize)}</strong></span>
+              <span>尺寸: ${item.compressedWidth} × ${item.compressedHeight} px</span>
+            </div>
+          `;
+          downloadBtn = `
+            <button onclick="downloadSingle('${item.id}')" class="p-2 text-brand-600 hover:bg-brand-50 rounded-lg transition-colors title="下载此图片">
+              <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"></path>
+              </svg>
+            </button>
+          `;
+        } else if (item.status === 'error') {
+          statusBadge = `<span class="px-2 py-0.5 text-[11px] font-medium bg-rose-50 text-rose-600 border border-rose-200 rounded-md">失败</span>`;
+        }
+
+        return `
+          <div class="bg-white rounded-2xl p-4 border border-slate-200/90 shadow-sm hover:shadow-md transition-all flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
+            <div class="flex items-center space-x-3.5 flex-1 min-w-0">
+              <div class="w-14 h-14 rounded-xl bg-slate-100 flex-shrink-0 overflow-hidden border border-slate-200 flex items-center justify-center">
+                <img src="${item.previewUrl}" alt="${item.file.name}" class="w-full h-full object-cover">
+              </div>
+              <div class="space-y-1 min-w-0 flex-1">
+                <div class="flex items-center space-x-2">
+                  <h4 class="text-sm font-semibold text-slate-800 truncate" title="${item.file.name}">${item.file.name}</h4>
+                  ${statusBadge}
+                </div>
+                <div class="text-xs text-slate-400 flex flex-wrap items-center gap-x-3 gap-y-1">
+                  <span>原图: ${formatBytes(item.originalSize)}</span>
+                  <span>分辨率: ${item.width} × ${item.height} px</span>
+                </div>
+                ${resultInfo}
+              </div>
+            </div>
+
+            <div class="flex items-center space-x-1 self-end sm:self-center">
+              ${downloadBtn}
+              <button onclick="removeFile('${item.id}')" class="p-2 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition-colors" title="移除">
+                <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                  <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16"></path>
+                </svg>
+              </button>
+            </div>
+          </div>
+        `;
+      }).join('');
+    }
+
+    // 更新统计栏信息
+    function updateStats() {
+      const count = state.files.length;
+      statCount.textContent = `${count} 张`;
+
+      const totalOrig = state.files.reduce((sum, f) => sum + f.originalSize, 0);
+      statOrigSize.textContent = formatBytes(totalOrig);
+
+      const doneFiles = state.files.filter(f => f.status === 'done');
+      if (doneFiles.length > 0) {
+        const totalComp = doneFiles.reduce((sum, f) => sum + f.compressedSize, 0);
+        const doneOrig = doneFiles.reduce((sum, f) => sum + f.originalSize, 0);
+        statCompSize.textContent = formatBytes(totalComp);
+
+        const totalSaved = doneOrig - totalComp;
+        const totalPercent = Math.round((totalSaved / doneOrig) * 100);
+        
+        statSavingsContainer.classList.remove('hidden');
+        statSavingsBadge.textContent = totalPercent >= 0 ? `节省 ${totalPercent}% (${formatBytes(totalSaved)})` : `增大 ${Math.abs(totalPercent)}%`;
+      } else {
+        statCompSize.textContent = '--';
+        statSavingsContainer.classList.add('hidden');
+      }
+    }
+
+    // 移除单个文件
+    window.removeFile = function(id) {
+      const target = state.files.find(f => f.id === id);
+      if (target) {
+        URL.revokeObjectURL(target.previewUrl);
+      }
+      state.files = state.files.filter(f => f.id !== id);
+      renderImageList();
+      updateStats();
+    };
+
+    // 清空全部
+    clearAllBtn.addEventListener('click', () => {
+      if (state.files.length === 0) return;
+      state.files.forEach(f => URL.revokeObjectURL(f.previewUrl));
+      state.files = [];
+      renderImageList();
+      updateStats();
+      showToast('已清空所有待处理图片', 'info');
+    });
+
+    // 模式切换
+    function setMode(mode) {
+      state.mode = mode;
+      const tabs = [
+        { btn: modeOriginalBtn, active: mode === 'original' },
+        { btn: modeCustomBtn, active: mode === 'custom' },
+        { btn: modeScaleBtn, active: mode === 'scale' }
+      ];
+
+      tabs.forEach(({ btn, active }) => {
+        if (active) {
+          btn.className = 'mode-tab-btn py-1.5 text-xs font-medium rounded-lg transition-all shadow-sm bg-white text-slate-900';
+        } else {
+          btn.className = 'mode-tab-btn py-1.5 text-xs font-medium rounded-lg text-slate-600 hover:text-slate-900 transition-all';
+        }
+      });
+
+      customSizePanel.classList.toggle('hidden', mode !== 'custom');
+      scaleSizePanel.classList.toggle('hidden', mode !== 'scale');
+    }
+
+    modeOriginalBtn.addEventListener('click', () => setMode('original'));
+    modeCustomBtn.addEventListener('click', () => setMode('custom'));
+    modeScaleBtn.addEventListener('click', () => setMode('scale'));
+
+    // 画质滑块与预设按钮
+    qualityRange.addEventListener('input', (e) => {
+      const val = parseInt(e.target.value);
+      state.quality = val / 100;
+      qualityValBadge.textContent = `${val}%`;
+      updatePresetButtonStyles(val);
+    });
+
+    qualityPresetBtns.forEach(btn => {
+      btn.addEventListener('click', () => {
+        const val = parseInt(btn.getAttribute('data-quality'));
+        qualityRange.value = val;
+        state.quality = val / 100;
+        qualityValBadge.textContent = `${val}%`;
+        updatePresetButtonStyles(val);
+      });
+    });
+
+    function updatePresetButtonStyles(val) {
+      qualityPresetBtns.forEach(btn => {
+        const q = parseInt(btn.getAttribute('data-quality'));
+        if (q === val) {
+          btn.className = 'quality-preset-btn text-xs py-1 px-2 rounded-md border border-brand-500 bg-brand-50 text-brand-600 font-medium transition-all text-center';
+        } else {
+          btn.className = 'quality-preset-btn text-xs py-1 px-2 rounded-md border border-slate-200 text-slate-600 hover:border-brand-500 hover:text-brand-600 hover:bg-brand-50/50 transition-all text-center';
+        }
+      });
+    }
+
+    // 缩放比例滑块
+    scaleRange.addEventListener('input', (e) => {
+      const val = parseInt(e.target.value);
+      state.scale = val / 100;
+      scaleValBadge.textContent = `${val}%`;
+    });
+
+    // 格式与后缀设置
+    formatSelect.addEventListener('change', (e) => {
+      state.format = e.target.value;
+      updateFilenamePreview();
+    });
+
+    fileSuffixInput.addEventListener('input', (e) => {
+      state.suffix = e.target.value;
+      updateFilenamePreview();
+    });
+
+    function updateFilenamePreview() {
+      const suffix = fileSuffixInput.value || '';
+      let ext = 'jpg';
+      if (state.format === 'image/webp') ext = 'webp';
+      else if (state.format === 'image/png') ext = 'png';
+      else if (state.format === 'image/jpeg') ext = 'jpg';
+      filenamePreview.textContent = `photo${suffix}.${ext}`;
+    }
+
+    // 恢复默认配置
+    resetParamsBtn.addEventListener('click', () => {
+      setMode('original');
+      qualityRange.value = 85;
+      state.quality = 0.85;
+      qualityValBadge.textContent = '85%';
+      updatePresetButtonStyles(85);
+
+      scaleRange.value = 75;
+      state.scale = 0.75;
+      scaleValBadge.textContent = '75%';
+
+      customWidthInput.value = '';
+      customHeightInput.value = '';
+      keepRatioInput.checked = true;
+
+      formatSelect.value = 'original';
+      state.format = 'original';
+
+      fileSuffixInput.value = '_min';
+      state.suffix = '_min';
+
+      updateFilenamePreview();
+      showToast('配置已恢复默认', 'info');
+    });
+
+    // 核心压缩单张图片函数
+    function compressImage(item) {
+      return new Promise((resolve, reject) => {
+        const img = new Image();
+        img.crossOrigin = 'anonymous';
+
+        img.onload = () => {
+          let targetWidth = img.naturalWidth;
+          let targetHeight = img.naturalHeight;
+
+          // 计算尺寸
+          if (state.mode === 'scale') {
+            targetWidth = Math.max(1, Math.round(img.naturalWidth * state.scale));
+            targetHeight = Math.max(1, Math.round(img.naturalHeight * state.scale));
+          } else if (state.mode === 'custom') {
+            const inputW = parseInt(customWidthInput.value, 10);
+            const inputH = parseInt(customHeightInput.value, 10);
+            const keepRatio = keepRatioInput.checked;
+
+            if (inputW && inputH) {
+              if (keepRatio) {
+                const ratio = Math.min(inputW / img.naturalWidth, inputH / img.naturalHeight);
+                targetWidth = Math.max(1, Math.round(img.naturalWidth * ratio));
+                targetHeight = Math.max(1, Math.round(img.naturalHeight * ratio));
+              } else {
+                targetWidth = inputW;
+                targetHeight = inputH;
+              }
+            } else if (inputW && !inputH) {
+              targetWidth = inputW;
+              targetHeight = keepRatio ? Math.max(1, Math.round(img.naturalHeight * (inputW / img.naturalWidth))) : img.naturalHeight;
+            } else if (!inputW && inputH) {
+              targetHeight = inputH;
+              targetWidth = keepRatio ? Math.max(1, Math.round(img.naturalWidth * (inputH / img.naturalHeight))) : img.naturalWidth;
+            }
+          }
+
+          const canvas = document.createElement('canvas');
+          canvas.width = targetWidth;
+          canvas.height = targetHeight;
+          const ctx = canvas.getContext('2d');
+
+          // 高质量渲染平滑度
+          ctx.imageSmoothingEnabled = true;
+          ctx.imageSmoothingQuality = 'high';
+
+          // 绘制图片
+          ctx.drawImage(img, 0, 0, targetWidth, targetHeight);
+
+          // 决定输出类型
+          let outputMime = item.file.type || 'image/jpeg';
+          if (state.format !== 'original') {
+            outputMime = state.format;
+          }
+
+          canvas.toBlob((blob) => {
+            if (!blob) {
+              reject(new Error('图片转换 Blob 失败'));
+              return;
+            }
+            resolve({
+              blob,
+              size: blob.size,
+              width: targetWidth,
+              height: targetHeight
+            });
+          }, outputMime, state.quality);
+        };
+
+        img.onerror = (err) => reject(err);
+        img.src = item.previewUrl;
+      });
+    }
+
+    // 批量压缩执行
+    startCompressBtn.addEventListener('click', async () => {
+      if (state.files.length === 0 || state.isProcessing) return;
+
+      state.isProcessing = true;
+      startCompressBtn.disabled = true;
+      compressBtnText.textContent = '正在压缩处理...';
+      globalProgressCard.classList.remove('hidden');
+
+      const total = state.files.length;
+      let completed = 0;
+
+      for (let i = 0; i < total; i++) {
+        const item = state.files[i];
+        item.status = 'processing';
+        renderImageList();
+
+        globalProgressStatus.textContent = `正在处理: ${item.file.name} (${i + 1}/${total})`;
+        globalProgressPercent.textContent = `${Math.round(((i) / total) * 100)}%`;
+        globalProgressBar.style.width = `${Math.round(((i) / total) * 100)}%`;
+
+        try {
+          const result = await compressImage(item);
+          item.compressedBlob = result.blob;
+          item.compressedSize = result.size;
+          item.compressedWidth = result.width;
+          item.compressedHeight = result.height;
+          item.status = 'done';
+        } catch (error) {
+          console.error(error);
+          item.status = 'error';
+        }
+
+        completed++;
+        renderImageList();
+        updateStats();
+      }
+
+      globalProgressPercent.textContent = '100%';
+      globalProgressBar.style.width = '100%';
+      globalProgressStatus.textContent = `已完成全部 ${total} 张图片的压缩！`;
+
+      setTimeout(() => {
+        globalProgressCard.classList.add('hidden');
+      }, 2500);
+
+      state.isProcessing = false;
+      startCompressBtn.disabled = false;
+      compressBtnText.textContent = '重新批量压缩';
+      showToast('所有图片压缩完成！', 'success');
+    });
+
+    // 获取格式化后的文件名
+    function getOutputFilename(originalName, outputMime) {
+      const lastDotIndex = originalName.lastIndexOf('.');
+      const baseName = lastDotIndex !== -1 ? originalName.substring(0, lastDotIndex) : originalName;
+      let ext = lastDotIndex !== -1 ? originalName.substring(lastDotIndex + 1) : 'jpg';
+
+      if (state.format === 'image/webp') ext = 'webp';
+      else if (state.format === 'image/png') ext = 'png';
+      else if (state.format === 'image/jpeg') ext = 'jpg';
+
+      const suffix = state.suffix || '';
+      return `${baseName}${suffix}.${ext}`;
+    }
+
+    // 单张下载
+    window.downloadSingle = function(id) {
+      const item = state.files.find(f => f.id === id);
+      if (!item || !item.compressedBlob) return;
+
+      const url = URL.createObjectURL(item.compressedBlob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = getOutputFilename(item.file.name, item.compressedBlob.type);
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+    };
+
+    // 一键打包 ZIP 下载
+    batchDownloadZipBtn.addEventListener('click', async () => {
+      const doneFiles = state.files.filter(f => f.status === 'done' && f.compressedBlob);
+      if (doneFiles.length === 0) {
+        showToast('没有可供下载的已压缩图片', 'warning');
+        return;
+      }
+
+      showToast('正在打包 ZIP 压缩包，请稍候...', 'info');
+      batchDownloadZipBtn.disabled = true;
+
+      try {
+        const zip = new JSZip();
+        doneFiles.forEach((item) => {
+          const filename = getOutputFilename(item.file.name, item.compressedBlob.type);
+          zip.file(filename, item.compressedBlob);
+        });
+
+        const zipBlob = await zip.generateAsync({ type: 'blob' });
+        const url = URL.createObjectURL(zipBlob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `compressed_images_${Date.now()}.zip`;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        URL.revokeObjectURL(url);
+
+        showToast('ZIP 压缩包已开始下载！', 'success');
+      } catch (err) {
+        console.error(err);
+        showToast('打包 ZIP 失败，请尝试单张下载', 'error');
+      } finally {
+        batchDownloadZipBtn.disabled = false;
+      }
+    });
+
+    // 初始化
+    updateFilenamePreview();
+  </script>
 </body>
 </html>
