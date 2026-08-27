@@ -227,7 +227,7 @@
             <span id="compress-btn-text">开始批量压缩</span>
           </button>
 
-          <button id="batch-download-zip-btn" class="hidden w-full py-2.5 px-4 rounded-xl bg-emerald-600 text-white font-medium shadow-sm hover:bg-emerald-700 active:scale-[0.99] transition-all flex items-center justify-center space-x-2">
+          <button id="batch-download-zip-btn" class="hidden w-full py-2.5 px-4 rounded-xl bg-emerald-600 text-white font-medium shadow-sm hover:bg-emerald-700 active:scale-[0.99] transition-all flex items-center justify-center space-x-2 disabled:opacity-40 disabled:cursor-not-allowed disabled:shadow-none disabled:active:scale-100">
             <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
               <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"></path>
             </svg>
@@ -286,7 +286,7 @@
           </div>
 
           <div class="flex items-center space-x-2">
-            <button id="clear-all-btn" class="px-3 py-1.5 text-xs text-rose-600 hover:bg-rose-50 rounded-lg transition-colors border border-rose-200/80 flex items-center space-x-1">
+            <button id="clear-all-btn" class="px-3 py-1.5 text-xs text-rose-600 hover:bg-rose-50 rounded-lg transition-colors border border-rose-200/80 flex items-center space-x-1 disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-transparent">
               <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                 <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16"></path>
               </svg>
@@ -559,6 +559,7 @@
         statsContainer.classList.add('hidden');
         batchDownloadZipBtn.classList.add('hidden');
         startCompressBtn.disabled = true;
+        clearAllBtn.disabled = true;
         imageList.innerHTML = '';
         return;
       }
@@ -566,11 +567,13 @@
       emptyState.classList.add('hidden');
       statsContainer.classList.remove('hidden');
       startCompressBtn.disabled = state.isProcessing;
+      clearAllBtn.disabled = state.isProcessing;
 
       // 检查是否有完成压缩的文件
       const doneCount = state.files.filter(f => f.status === 'done').length;
       if (doneCount > 0) {
         batchDownloadZipBtn.classList.remove('hidden');
+        batchDownloadZipBtn.disabled = state.isProcessing;
       } else {
         batchDownloadZipBtn.classList.add('hidden');
       }
@@ -597,7 +600,7 @@
             </div>
           `;
           downloadBtn = `
-            <button onclick="downloadSingle('${item.id}')" class="p-2 text-brand-600 hover:bg-brand-50 rounded-lg transition-colors title="下载此图片">
+            <button onclick="downloadSingle('${item.id}')" ${state.isProcessing ? 'disabled' : ''} class="p-2 text-brand-600 hover:bg-brand-50 rounded-lg transition-colors disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-transparent" title="${state.isProcessing ? '压缩处理中，无法下载' : '下载此图片'}">
               <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                 <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"></path>
               </svg>
@@ -628,7 +631,7 @@
 
             <div class="flex items-center space-x-1 self-end sm:self-center">
               ${downloadBtn}
-              <button onclick="removeFile('${item.id}')" class="p-2 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition-colors" title="移除">
+              <button onclick="removeFile('${item.id}')" ${state.isProcessing ? 'disabled' : ''} class="p-2 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition-colors disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-transparent" title="${state.isProcessing ? '压缩处理中，无法移除' : '移除'}">
                 <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                   <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16"></path>
                 </svg>
@@ -666,6 +669,7 @@
 
     // 移除单个文件
     window.removeFile = function(id) {
+      if (state.isProcessing) return;
       const target = state.files.find(f => f.id === id);
       if (target) {
         URL.revokeObjectURL(target.previewUrl);
@@ -677,7 +681,7 @@
 
     // 清空全部
     clearAllBtn.addEventListener('click', () => {
-      if (state.files.length === 0) return;
+      if (state.isProcessing || state.files.length === 0) return;
       state.files.forEach(f => URL.revokeObjectURL(f.previewUrl));
       state.files = [];
       renderImageList();
@@ -874,50 +878,58 @@
 
       state.isProcessing = true;
       startCompressBtn.disabled = true;
+      clearAllBtn.disabled = true;
+      batchDownloadZipBtn.disabled = true;
       compressBtnText.textContent = '正在压缩处理...';
       globalProgressCard.classList.remove('hidden');
+      renderImageList();
 
       const total = state.files.length;
       let completed = 0;
 
-      for (let i = 0; i < total; i++) {
-        const item = state.files[i];
-        item.status = 'processing';
-        renderImageList();
+      try {
+        for (let i = 0; i < total; i++) {
+          const item = state.files[i];
+          item.status = 'processing';
+          renderImageList();
 
-        globalProgressStatus.textContent = `正在处理: ${item.file.name} (${i + 1}/${total})`;
-        globalProgressPercent.textContent = `${Math.round(((i) / total) * 100)}%`;
-        globalProgressBar.style.width = `${Math.round(((i) / total) * 100)}%`;
+          globalProgressStatus.textContent = `正在处理: ${item.file.name} (${i + 1}/${total})`;
+          globalProgressPercent.textContent = `${Math.round(((i) / total) * 100)}%`;
+          globalProgressBar.style.width = `${Math.round(((i) / total) * 100)}%`;
 
-        try {
-          const result = await compressImage(item);
-          item.compressedBlob = result.blob;
-          item.compressedSize = result.size;
-          item.compressedWidth = result.width;
-          item.compressedHeight = result.height;
-          item.status = 'done';
-        } catch (error) {
-          console.error(error);
-          item.status = 'error';
+          try {
+            const result = await compressImage(item);
+            item.compressedBlob = result.blob;
+            item.compressedSize = result.size;
+            item.compressedWidth = result.width;
+            item.compressedHeight = result.height;
+            item.status = 'done';
+          } catch (error) {
+            console.error(error);
+            item.status = 'error';
+          }
+
+          completed++;
+          renderImageList();
+          updateStats();
         }
 
-        completed++;
+        globalProgressPercent.textContent = '100%';
+        globalProgressBar.style.width = '100%';
+        globalProgressStatus.textContent = `已完成全部 ${total} 张图片的压缩！`;
+
+        setTimeout(() => {
+          globalProgressCard.classList.add('hidden');
+        }, 2500);
+
+        showToast('所有图片压缩完成！', 'success');
+      } finally {
+        state.isProcessing = false;
+        startCompressBtn.disabled = false;
+        compressBtnText.textContent = '重新批量压缩';
         renderImageList();
         updateStats();
       }
-
-      globalProgressPercent.textContent = '100%';
-      globalProgressBar.style.width = '100%';
-      globalProgressStatus.textContent = `已完成全部 ${total} 张图片的压缩！`;
-
-      setTimeout(() => {
-        globalProgressCard.classList.add('hidden');
-      }, 2500);
-
-      state.isProcessing = false;
-      startCompressBtn.disabled = false;
-      compressBtnText.textContent = '重新批量压缩';
-      showToast('所有图片压缩完成！', 'success');
     });
 
     // 获取格式化后的文件名
@@ -936,6 +948,7 @@
 
     // 单张下载
     window.downloadSingle = function(id) {
+      if (state.isProcessing) return;
       const item = state.files.find(f => f.id === id);
       if (!item || !item.compressedBlob) return;
 
@@ -951,6 +964,7 @@
 
     // 一键打包 ZIP 下载
     batchDownloadZipBtn.addEventListener('click', async () => {
+      if (state.isProcessing) return;
       const doneFiles = state.files.filter(f => f.status === 'done' && f.compressedBlob);
       if (doneFiles.length === 0) {
         showToast('没有可供下载的已压缩图片', 'warning');
@@ -982,7 +996,7 @@
         console.error(err);
         showToast('打包 ZIP 失败，请尝试单张下载', 'error');
       } finally {
-        batchDownloadZipBtn.disabled = false;
+        batchDownloadZipBtn.disabled = state.isProcessing;
       }
     });
 
