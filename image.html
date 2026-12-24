@@ -34,9 +34,6 @@
       }
     }
   </script>
-  <!-- JSZip CDN for batch zip download -->
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
-
   <style>
     /* 自定义滚动条 */
     ::-webkit-scrollbar {
@@ -1789,15 +1786,15 @@
       }
     });
 
-    // 获取格式化后的文件名
+    // 获取格式化后的文件名（按实际输出的 MIME 决定扩展名）
     function getOutputFilename(originalName, outputMime) {
       const lastDotIndex = originalName.lastIndexOf('.');
       const baseName = lastDotIndex !== -1 ? originalName.substring(0, lastDotIndex) : originalName;
       let ext = lastDotIndex !== -1 ? originalName.substring(lastDotIndex + 1) : 'jpg';
 
-      if (state.format === 'image/webp') ext = 'webp';
-      else if (state.format === 'image/png') ext = 'png';
-      else if (state.format === 'image/jpeg') ext = 'jpg';
+      if (outputMime === 'image/webp') ext = 'webp';
+      else if (outputMime === 'image/png') ext = 'png';
+      else if (outputMime === 'image/jpeg') ext = 'jpg';
 
       const suffix = state.suffix || '';
       return `${baseName}${suffix}.${ext}`;
@@ -1819,40 +1816,253 @@
       URL.revokeObjectURL(url);
     };
 
+    // ==================== 批量 ZIP 打包（Streaming STORE 实现） ====================
+    // 图片本身已是压缩格式，直接以 STORE（不二次压缩）写入 ZIP：
+    // 逐张流式校验 CRC32，只保留原 Blob 引用与文件头，避免像 JSZip 那样把上千张图片
+    // 全部读入 JS 内存导致内存溢出 / 打包失败，同时全程上报进度、不阻塞页面。
+    const ZIP_MAX_UINT32 = 0xFFFFFFFF;
+    const ZIP_MAX_ENTRIES = 0xFFFF;
+
+    const CRC32_TABLE = (() => {
+      const table = new Uint32Array(256);
+      for (let n = 0; n < 256; n++) {
+        let c = n;
+        for (let k = 0; k < 8; k++) {
+          c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
+        }
+        table[n] = c >>> 0;
+      }
+      return table;
+    })();
+
+    function crc32Update(crc, bytes) {
+      let c = crc;
+      const table = CRC32_TABLE;
+      for (let i = 0; i < bytes.length; i++) {
+        c = table[(c ^ bytes[i]) & 0xFF] ^ (c >>> 8);
+      }
+      return c;
+    }
+
+    async function computeCrc32(blob) {
+      let crc = 0xFFFFFFFF;
+      if (blob.stream && typeof ReadableStream !== 'undefined') {
+        const reader = blob.stream().getReader();
+        try {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            crc = crc32Update(crc, value);
+          }
+        } finally {
+          try { reader.releaseLock(); } catch (e) { /* ignore */ }
+        }
+      } else {
+        const data = new Uint8Array(await blob.arrayBuffer());
+        crc = crc32Update(crc, data);
+      }
+      return (crc ^ 0xFFFFFFFF) >>> 0;
+    }
+
+    function toDosDateTime(timestamp) {
+      const d = new Date(timestamp || Date.now());
+      const year = Math.min(2107, Math.max(1980, d.getFullYear()));
+      const dosDate = ((year - 1980) << 9) | ((d.getMonth() + 1) << 5) | d.getDate();
+      const dosTime = (d.getHours() << 11) | (d.getMinutes() << 5) | Math.floor(d.getSeconds() / 2);
+      return { dosDate, dosTime };
+    }
+
+    // 生成唯一且合法的 ZIP 内文件名（避免同名覆盖、非法字符）
+    function makeUniqueZipName(name, usedNames) {
+      const safe = (name || 'image').replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_') || 'image';
+      const keyOf = (s) => s.toLowerCase();
+      if (!usedNames.has(keyOf(safe))) {
+        usedNames.add(keyOf(safe));
+        return safe;
+      }
+      const dot = safe.lastIndexOf('.');
+      const stem = dot > 0 ? safe.slice(0, dot) : safe;
+      const ext = dot > 0 ? safe.slice(dot) : '';
+      let i = 1;
+      let candidate;
+      do {
+        candidate = `${stem} (${i})${ext}`;
+        i++;
+      } while (usedNames.has(keyOf(candidate)));
+      usedNames.add(keyOf(candidate));
+      return candidate;
+    }
+
+    async function buildZipBlob(doneFiles, onProgress) {
+      const total = doneFiles.length;
+      if (total > ZIP_MAX_ENTRIES) {
+        throw new Error('ZIP_TOO_MANY_FILES');
+      }
+
+      const encoder = new TextEncoder();
+      const parts = [];
+      const centralEntries = [];
+      const usedNames = new Set();
+      let offset = 0;
+      let lastYield = performance.now();
+
+      const ensureCapacity = (extra) => {
+        if (offset + extra > ZIP_MAX_UINT32) throw new Error('ZIP_TOO_LARGE');
+      };
+
+      for (let i = 0; i < total; i++) {
+        const item = doneFiles[i];
+        const blob = item.compressedBlob;
+
+        if (onProgress) onProgress('校验', i, total);
+
+        const size = blob.size;
+        if (size > ZIP_MAX_UINT32) throw new Error('FILE_TOO_LARGE');
+
+        const crc = await computeCrc32(blob);
+        const zipName = makeUniqueZipName(getOutputFilename(item.file.name, blob.type), usedNames);
+        const nameBytes = encoder.encode(zipName);
+        if (nameBytes.length > 0xFFFF) throw new Error('FILENAME_TOO_LONG');
+
+        const { dosDate, dosTime } = toDosDateTime(item.file.lastModified || Date.now());
+        const localOffset = offset;
+
+        // 本地文件头（30 字节 + 文件名）
+        const localHeader = new Uint8Array(30 + nameBytes.length);
+        const lv = new DataView(localHeader.buffer);
+        lv.setUint32(0, 0x04034b50, true);      // signature
+        lv.setUint16(4, 20, true);              // version needed
+        lv.setUint16(6, 0x0800, true);          // UTF-8 filename flag
+        lv.setUint16(8, 0, true);               // method: STORE
+        lv.setUint16(10, dosTime, true);
+        lv.setUint16(12, dosDate, true);
+        lv.setUint32(14, crc, true);
+        lv.setUint32(18, size, true);           // compressed size
+        lv.setUint32(22, size, true);           // uncompressed size
+        lv.setUint16(26, nameBytes.length, true);
+        lv.setUint16(28, 0, true);              // extra length
+        localHeader.set(nameBytes, 30);
+
+        ensureCapacity(localHeader.length);
+        parts.push(localHeader);
+        offset += localHeader.length;
+
+        // 数据部分直接引用原压缩 Blob，不拷贝进 JS 内存
+        ensureCapacity(size);
+        parts.push(blob);
+        offset += size;
+
+        centralEntries.push({ nameBytes, crc, size, localOffset, dosDate, dosTime });
+
+        if (onProgress) onProgress('打包', i + 1, total);
+        // 每 ~50ms 让出主线程刷新进度，避免上千个文件时定时器过密拖慢速度
+        if (performance.now() - lastYield > 50) {
+          await yieldToUI();
+          lastYield = performance.now();
+        }
+      }
+
+      // 中央目录
+      const centralOffset = offset;
+      let centralSize = 0;
+      for (const entry of centralEntries) {
+        const centralHeader = new Uint8Array(46 + entry.nameBytes.length);
+        const cv = new DataView(centralHeader.buffer);
+        cv.setUint32(0, 0x02014b50, true);        // signature
+        cv.setUint16(4, 20, true);                // version made by
+        cv.setUint16(6, 20, true);                // version needed
+        cv.setUint16(8, 0x0800, true);            // UTF-8 filename flag
+        cv.setUint16(10, 0, true);                // method: STORE
+        cv.setUint16(12, entry.dosTime, true);
+        cv.setUint16(14, entry.dosDate, true);
+        cv.setUint32(16, entry.crc, true);
+        cv.setUint32(20, entry.size, true);
+        cv.setUint32(24, entry.size, true);
+        cv.setUint16(28, entry.nameBytes.length, true);
+        cv.setUint16(30, 0, true);                // extra length
+        cv.setUint16(32, 0, true);                // comment length
+        cv.setUint16(34, 0, true);                // disk number start
+        cv.setUint16(36, 0, true);                // internal attrs
+        cv.setUint32(38, 0, true);                // external attrs
+        cv.setUint32(42, entry.localOffset, true);
+        centralHeader.set(entry.nameBytes, 46);
+
+        ensureCapacity(centralHeader.length);
+        parts.push(centralHeader);
+        offset += centralHeader.length;
+        centralSize += centralHeader.length;
+      }
+
+      // 中央目录结束记录 EOCD
+      ensureCapacity(22);
+      const eocd = new Uint8Array(22);
+      const ev = new DataView(eocd.buffer);
+      ev.setUint32(0, 0x06054b50, true);
+      ev.setUint16(4, 0, true);                    // this disk
+      ev.setUint16(6, 0, true);                    // central dir start disk
+      ev.setUint16(8, total, true);                // entries on this disk
+      ev.setUint16(10, total, true);               // total entries
+      ev.setUint32(12, centralSize, true);         // central dir size
+      ev.setUint32(16, centralOffset, true);       // central dir offset
+      ev.setUint16(20, 0, true);                   // comment length
+      parts.push(eocd);
+
+      return new Blob(parts, { type: 'application/zip' });
+    }
+
     // 一键打包 ZIP 下载
+    let isZipping = false;
     batchDownloadZipBtn.addEventListener('click', async () => {
-      if (state.isProcessing) return;
+      if (state.isProcessing || isZipping) return;
       const doneFiles = state.files.filter(f => f.status === 'done' && f.compressedBlob);
       if (doneFiles.length === 0) {
         showToast('没有可供下载的已压缩图片', 'warning');
         return;
       }
 
-      showToast('正在打包 ZIP 压缩包，请稍候...', 'info');
+      isZipping = true;
       batchDownloadZipBtn.disabled = true;
+      showUploadLoading('正在打包 ZIP 压缩包…', `0 / ${doneFiles.length}`, 0);
 
+      let url = '';
       try {
-        const zip = new JSZip();
-        doneFiles.forEach((item) => {
-          const filename = getOutputFilename(item.file.name, item.compressedBlob.type);
-          zip.file(filename, item.compressedBlob);
+        const zipBlob = await buildZipBlob(doneFiles, (phase, done, total) => {
+          showUploadLoading('正在打包 ZIP 压缩包…', `${phase} ${done} / ${total} 张`, Math.round((done / total) * 100));
         });
 
-        const zipBlob = await zip.generateAsync({ type: 'blob' });
-        const url = URL.createObjectURL(zipBlob);
+        showUploadLoading('打包完成，正在开始下载…', `${doneFiles.length} / ${doneFiles.length} 张 · ${formatBytes(zipBlob.size)}`, 100);
+        await yieldToUI();
+
+        url = URL.createObjectURL(zipBlob);
         const a = document.createElement('a');
         a.href = url;
         a.download = `compressed_images_${Date.now()}.zip`;
         document.body.appendChild(a);
         a.click();
         document.body.removeChild(a);
-        URL.revokeObjectURL(url);
 
-        showToast('ZIP 压缩包已开始下载！', 'success');
+        // 大文件下载需要时间，延后释放 Blob URL，避免下载被中断
+        const urlToRevoke = url;
+        url = '';
+        setTimeout(() => URL.revokeObjectURL(urlToRevoke), 300000);
+
+        showToast(`ZIP 打包完成（${formatBytes(zipBlob.size)}，共 ${doneFiles.length} 张）`, 'success');
       } catch (err) {
-        console.error(err);
-        showToast('打包 ZIP 失败，请尝试单张下载', 'error');
+        console.error('ZIP 打包失败:', err);
+        if (url) URL.revokeObjectURL(url);
+        const msg = err && err.message;
+        if (msg === 'ZIP_TOO_LARGE') {
+          showToast('压缩后总大小超过 4GB，超出单个 ZIP 的浏览器限制，请分批或单张下载', 'error');
+        } else if (msg === 'ZIP_TOO_MANY_FILES') {
+          showToast('图片数量超过单个 ZIP 上限（65535 张），请分批下载', 'error');
+        } else if (msg === 'FILE_TOO_LARGE') {
+          showToast('存在单张压缩后超过 4GB 的图片，请单张下载', 'error');
+        } else {
+          showToast('打包 ZIP 失败：' + (msg || '未知错误'), 'error');
+        }
       } finally {
+        hideUploadLoading();
+        isZipping = false;
         batchDownloadZipBtn.disabled = state.isProcessing;
       }
     });
