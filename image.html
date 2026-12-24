@@ -54,6 +54,25 @@
     ::-webkit-scrollbar-thumb:hover {
       background: #94a3b8;
     }
+    /* 上传读取 Loading 遮罩 */
+    #upload-loading-overlay {
+      display: flex;
+    }
+    #upload-loading-overlay.hidden {
+      display: none;
+    }
+    /* 右侧图片列表：独立纵向滚动条，不撑高整个页面 */
+    .image-list-scroll {
+      max-height: max(240px, calc(100vh - 30rem));
+      overflow-y: auto;
+      overscroll-behavior: contain;
+      padding-right: 4px;
+    }
+    /* 批量压缩进行中：禁用单条操作按钮，避免整列表重绘 */
+    #image-list.is-processing .item-action-btn {
+      opacity: 0.4;
+      pointer-events: none;
+    }
     /* 玻璃拟态效果 */
     .glass-effect {
       background: rgba(255, 255, 255, 0.85);
@@ -338,8 +357,8 @@
           </div>
         </div>
 
-        <!-- 图片列表 -->
-        <div id="image-list" class="space-y-3">
+        <!-- 图片列表（独立滚动区域） -->
+        <div id="image-list" class="image-list-scroll space-y-3">
           <!-- 动态生成的图片条目将插入此处 -->
         </div>
 
@@ -368,6 +387,21 @@
 
   <!-- 现代化 Toast 消息容器 -->
   <div id="toast-container" class="fixed top-5 right-5 z-50 flex flex-col space-y-2 pointer-events-none max-w-sm w-full"></div>
+
+  <!-- 上传读取 Loading 遮罩 -->
+  <div id="upload-loading-overlay" class="hidden fixed inset-0 z-50 bg-slate-900/30 backdrop-blur-sm items-center justify-center p-4" aria-live="polite" aria-busy="true">
+    <div class="bg-white rounded-2xl shadow-2xl border border-slate-200 w-full max-w-sm px-6 py-5 text-center space-y-3">
+      <div class="mx-auto w-10 h-10 rounded-full border-4 border-brand-100 border-t-brand-600 animate-spin"></div>
+      <div class="space-y-1">
+        <p id="upload-loading-title" class="text-sm font-semibold text-slate-800">正在读取图片…</p>
+        <p id="upload-loading-detail" class="text-xs text-slate-500">0 / 0</p>
+      </div>
+      <div class="w-full bg-slate-100 rounded-full h-2 overflow-hidden">
+        <div id="upload-loading-bar" class="bg-gradient-to-r from-brand-500 to-indigo-600 h-2 rounded-full transition-all duration-150" style="width: 0%"></div>
+      </div>
+      <p class="text-[11px] text-slate-400">图片较多时需要一些时间，请勿关闭页面</p>
+    </div>
+  </div>
 
   <!-- 图片处理 Worker 源码（type 非 javascript，不会作为页面脚本执行；由主线程通过 Blob URL 启动多线程 Worker） -->
   <script id="image-worker-src" type="text/js-worker">
@@ -973,6 +1007,26 @@
     const globalProgressPercent = document.getElementById('global-progress-percent');
     const globalProgressStatus = document.getElementById('global-progress-status');
 
+    // 上传 Loading 遮罩
+    const uploadLoadingOverlay = document.getElementById('upload-loading-overlay');
+    const uploadLoadingTitle = document.getElementById('upload-loading-title');
+    const uploadLoadingDetail = document.getElementById('upload-loading-detail');
+    const uploadLoadingBar = document.getElementById('upload-loading-bar');
+
+    function showUploadLoading(title, detail, percent) {
+      uploadLoadingTitle.textContent = title;
+      uploadLoadingDetail.textContent = detail;
+      uploadLoadingBar.style.width = `${Math.max(0, Math.min(100, percent))}%`;
+      uploadLoadingOverlay.classList.remove('hidden');
+    }
+
+    function hideUploadLoading() {
+      uploadLoadingOverlay.classList.add('hidden');
+    }
+
+    // 让出主线程一次，让浏览器有机会重绘 Loading 动画与响应交互
+    const yieldToUI = () => new Promise((resolve) => setTimeout(resolve, 0));
+
     // 工具函数：格式化字节大小
     function formatBytes(bytes, decimals = 2) {
       if (!bytes || bytes === 0) return '0 B';
@@ -1087,55 +1141,106 @@
     });
 
     // 文件处理与预览读取
+    let isImporting = false;
+
     async function handleFiles(fileList) {
       const files = Array.from(fileList || []);
       if (files.length === 0) return;
-
-      const newItems = [];
-      for (let i = 0; i < files.length; i++) {
-        const file = files[i];
-        const isImage = (file.type && file.type.startsWith('image/')) || /\.(jpe?g|png|webp|bmp|gif|avif|jfif|svg|ico)$/i.test(file.name);
-        if (!isImage) {
-          showToast(`文件 "${file.name}" 不是有效图片，已跳过`, 'warning');
-          continue;
-        }
-
-        const id = 'img_' + Date.now() + '_' + Math.random().toString(36).substr(2, 9) + '_' + i;
-        const previewUrl = URL.createObjectURL(file);
-
-        // 获取原图分辨率
-        const dimensions = await getImageDimensions(previewUrl);
-        // 读取原图 EXIF / GPS 元数据（纯本地解析）
-        const meta = await ExifMeta.fromFile(file);
-
-        newItems.push({
-          id,
-          file,
-          originalSize: file.size,
-          width: dimensions.width,
-          height: dimensions.height,
-          previewUrl,
-          meta,
-          metaPreserved: false,
-          compressedBlob: null,
-          compressedSize: 0,
-          compressedWidth: 0,
-          compressedHeight: 0,
-          status: 'pending' // pending, processing, done, error
-        });
+      if (isImporting) {
+        showToast('正在读取图片，请稍候再添加', 'info');
+        return;
       }
 
-      if (newItems.length === 0) return;
+      const validFiles = [];
+      let skipped = 0;
+      for (const file of files) {
+        const isImage = (file.type && file.type.startsWith('image/')) || /\.(jpe?g|png|webp|bmp|gif|avif|jfif|svg|ico)$/i.test(file.name);
+        if (isImage) validFiles.push(file);
+        else skipped++;
+      }
+      if (skipped > 0) showToast(`已跳过 ${skipped} 个非图片文件`, 'warning');
+      if (validFiles.length === 0) return;
 
-      state.files = [...state.files, ...newItems];
-      renderImageList();
-      updateStats();
-      showToast(`成功添加 ${newItems.length} 张图片`, 'success');
+      isImporting = true;
+      const total = validFiles.length;
+      showUploadLoading('正在读取图片…', `0 / ${total}`, 0);
+
+      const newItems = [];
+      let lastYield = performance.now();
+      try {
+        for (let i = 0; i < total; i++) {
+          const file = validFiles[i];
+          const id = 'img_' + Date.now() + '_' + Math.random().toString(36).substr(2, 9) + '_' + i;
+          let previewUrl = '';
+          try {
+            previewUrl = URL.createObjectURL(file);
+            // 获取原图分辨率
+            const dimensions = await getImageDimensions(previewUrl);
+            // 读取原图 EXIF / GPS 元数据（纯本地解析）
+            const meta = await ExifMeta.fromFile(file);
+            newItems.push({
+              id,
+              file,
+              originalSize: file.size,
+              width: dimensions.width,
+              height: dimensions.height,
+              previewUrl,
+              meta,
+              metaPreserved: false,
+              compressedBlob: null,
+              compressedSize: 0,
+              compressedWidth: 0,
+              compressedHeight: 0,
+              status: 'pending' // pending, processing, done, error
+            });
+          } catch (readErr) {
+            console.warn('读取图片失败:', file.name, readErr);
+            if (previewUrl) URL.revokeObjectURL(previewUrl);
+          }
+
+          const done = i + 1;
+          showUploadLoading('正在读取图片…', `${done} / ${total}`, Math.round((done / total) * 100));
+          // 定时让出主线程，保证 Loading 动画与页面交互不卡顿
+          if (performance.now() - lastYield > 50) {
+            await yieldToUI();
+            lastYield = performance.now();
+          }
+        }
+
+        if (newItems.length === 0) {
+          showToast('没有成功读取到有效图片', 'warning');
+          return;
+        }
+
+        state.files.push(...newItems);
+        syncListState();
+
+        // 分批追加列表节点，避免一次性插入上千条卡片阻塞主线程
+        const CHUNK_SIZE = 40;
+        for (let i = 0; i < newItems.length; i += CHUNK_SIZE) {
+          const chunk = newItems.slice(i, i + CHUNK_SIZE);
+          imageList.insertAdjacentHTML('beforeend', chunk.map(buildItemHtml).join(''));
+          const rendered = Math.min(i + CHUNK_SIZE, newItems.length);
+          showUploadLoading('正在生成图片列表…', `${rendered} / ${newItems.length}`, Math.round((rendered / newItems.length) * 100));
+          await yieldToUI();
+        }
+
+        updateStats();
+        syncListState();
+        showToast(`成功添加 ${newItems.length} 张图片`, 'success');
+      } catch (err) {
+        console.error('批量读取图片失败:', err);
+        showToast('读取图片时发生错误，请重试', 'error');
+      } finally {
+        hideUploadLoading();
+        isImporting = false;
+      }
     }
 
     function getImageDimensions(url) {
       return new Promise((resolve) => {
         const img = new Image();
+        img.decoding = 'async';
         img.onload = () => resolve({ width: img.naturalWidth, height: img.naturalHeight });
         img.onerror = () => resolve({ width: 0, height: 0 });
         img.src = url;
@@ -1171,96 +1276,105 @@
         </div>`;
     }
 
-    // 渲染图片列表
-    function renderImageList() {
-      if (state.files.length === 0) {
-        emptyState.classList.remove('hidden');
-        statsContainer.classList.add('hidden');
-        batchDownloadZipBtn.classList.add('hidden');
-        startCompressBtn.disabled = true;
-        clearAllBtn.disabled = true;
-        imageList.innerHTML = '';
-        return;
-      }
+    // 构建单条图片卡片的 HTML
+    function buildItemHtml(item) {
+      let statusBadge = '';
+      let resultInfo = '';
+      let downloadBtn = '';
 
-      emptyState.classList.add('hidden');
-      statsContainer.classList.remove('hidden');
-      startCompressBtn.disabled = state.isProcessing;
-      clearAllBtn.disabled = state.isProcessing;
+      if (item.status === 'pending') {
+        statusBadge = `<span class="px-2 py-0.5 text-[11px] font-medium bg-slate-100 text-slate-600 rounded-md">待压缩</span>`;
+      } else if (item.status === 'processing') {
+        statusBadge = `<span class="px-2 py-0.5 text-[11px] font-medium bg-amber-50 text-amber-600 border border-amber-200 rounded-md animate-pulse">处理中...</span>`;
+      } else if (item.status === 'done') {
+        const savings = Math.round((1 - item.compressedSize / item.originalSize) * 100);
+        const savingsColor = savings >= 0 ? 'bg-emerald-50 text-emerald-700 border-emerald-200' : 'bg-rose-50 text-rose-700 border-rose-200';
+        const savingsText = savings >= 0 ? `-${savings}%` : `+${Math.abs(savings)}%`;
 
-      // 检查是否有完成压缩的文件
-      const doneCount = state.files.filter(f => f.status === 'done').length;
-      if (doneCount > 0) {
-        batchDownloadZipBtn.classList.remove('hidden');
-        batchDownloadZipBtn.disabled = state.isProcessing;
-      } else {
-        batchDownloadZipBtn.classList.add('hidden');
-      }
-
-      imageList.innerHTML = state.files.map((item, index) => {
-        let statusBadge = '';
-        let resultInfo = '';
-        let downloadBtn = '';
-
-        if (item.status === 'pending') {
-          statusBadge = `<span class="px-2 py-0.5 text-[11px] font-medium bg-slate-100 text-slate-600 rounded-md">待压缩</span>`;
-        } else if (item.status === 'processing') {
-          statusBadge = `<span class="px-2 py-0.5 text-[11px] font-medium bg-amber-50 text-amber-600 border border-amber-200 rounded-md animate-pulse">处理中...</span>`;
-        } else if (item.status === 'done') {
-          const savings = Math.round((1 - item.compressedSize / item.originalSize) * 100);
-          const savingsColor = savings >= 0 ? 'bg-emerald-50 text-emerald-700 border-emerald-200' : 'bg-rose-50 text-rose-700 border-rose-200';
-          const savingsText = savings >= 0 ? `-${savings}%` : `+${Math.abs(savings)}%`;
-          
-          statusBadge = `<span class="px-2 py-0.5 text-[11px] font-bold ${savingsColor} border rounded-md">${savingsText}</span>`;
-          resultInfo = `
-            <div class="text-xs text-slate-500 flex flex-wrap items-center gap-x-3 gap-y-1">
-              <span>压缩后: <strong class="text-slate-800">${formatBytes(item.compressedSize)}</strong></span>
-              <span>尺寸: ${item.compressedWidth} × ${item.compressedHeight} px</span>
-              ${item.metaPreserved ? `<span class="text-emerald-600 font-medium">${item.meta && item.meta.hasGps ? 'EXIF/GPS 已保留' : 'EXIF 已保留'}</span>` : (item.meta && item.meta.hasExif ? '<span class="text-slate-400">已移除元数据</span>' : '')}
-            </div>
-          `;
-          downloadBtn = `
-            <button onclick="downloadSingle('${item.id}')" ${state.isProcessing ? 'disabled' : ''} class="p-2 text-brand-600 hover:bg-brand-50 rounded-lg transition-colors disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-transparent" title="${state.isProcessing ? '压缩处理中，无法下载' : '下载此图片'}">
-              <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"></path>
-              </svg>
-            </button>
-          `;
-        } else if (item.status === 'error') {
-          statusBadge = `<span class="px-2 py-0.5 text-[11px] font-medium bg-rose-50 text-rose-600 border border-rose-200 rounded-md">失败</span>`;
-        }
-
-        return `
-          <div class="bg-white rounded-2xl p-4 border border-slate-200/90 shadow-sm hover:shadow-md transition-all flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
-            <div class="flex items-center space-x-3.5 flex-1 min-w-0">
-              <div class="w-14 h-14 rounded-xl bg-slate-100 flex-shrink-0 overflow-hidden border border-slate-200 flex items-center justify-center">
-                <img src="${item.previewUrl}" alt="${item.file.name}" class="w-full h-full object-cover">
-              </div>
-              <div class="space-y-1 min-w-0 flex-1">
-                <div class="flex items-center space-x-2">
-                  <h4 class="text-sm font-semibold text-slate-800 truncate" title="${item.file.name}">${item.file.name}</h4>
-                  ${statusBadge}
-                </div>
-                <div class="text-xs text-slate-400 flex flex-wrap items-center gap-x-3 gap-y-1">
-                  <span>原图: ${formatBytes(item.originalSize)}</span>
-                  <span>分辨率: ${item.width} × ${item.height} px</span>
-                </div>
-                ${buildExifChips(item)}
-                ${resultInfo}
-              </div>
-            </div>
-
-            <div class="flex items-center space-x-1 self-end sm:self-center">
-              ${downloadBtn}
-              <button onclick="removeFile('${item.id}')" ${state.isProcessing ? 'disabled' : ''} class="p-2 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition-colors disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-transparent" title="${state.isProcessing ? '压缩处理中，无法移除' : '移除'}">
-                <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                  <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16"></path>
-                </svg>
-              </button>
-            </div>
+        statusBadge = `<span class="px-2 py-0.5 text-[11px] font-bold ${savingsColor} border rounded-md">${savingsText}</span>`;
+        resultInfo = `
+          <div class="text-xs text-slate-500 flex flex-wrap items-center gap-x-3 gap-y-1">
+            <span>压缩后: <strong class="text-slate-800">${formatBytes(item.compressedSize)}</strong></span>
+            <span>尺寸: ${item.compressedWidth} × ${item.compressedHeight} px</span>
+            ${item.metaPreserved ? `<span class="text-emerald-600 font-medium">${item.meta && item.meta.hasGps ? 'EXIF/GPS 已保留' : 'EXIF 已保留'}</span>` : (item.meta && item.meta.hasExif ? '<span class="text-slate-400">已移除元数据</span>' : '')}
           </div>
         `;
-      }).join('');
+        downloadBtn = `
+          <button onclick="downloadSingle('${item.id}')" class="item-action-btn p-2 text-brand-600 hover:bg-brand-50 rounded-lg transition-colors" title="下载此图片">
+            <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"></path>
+            </svg>
+          </button>
+        `;
+      } else if (item.status === 'error') {
+        statusBadge = `<span class="px-2 py-0.5 text-[11px] font-medium bg-rose-50 text-rose-600 border border-rose-200 rounded-md">失败</span>`;
+      }
+
+      return `
+        <div data-item-id="${item.id}" class="bg-white rounded-2xl p-4 border border-slate-200/90 shadow-sm hover:shadow-md transition-all flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
+          <div class="flex items-center space-x-3.5 flex-1 min-w-0">
+            <div class="w-14 h-14 rounded-xl bg-slate-100 flex-shrink-0 overflow-hidden border border-slate-200 flex items-center justify-center">
+              <img src="${item.previewUrl}" alt="${escapeHtml(item.file.name)}" loading="lazy" decoding="async" class="w-full h-full object-cover">
+            </div>
+            <div class="space-y-1 min-w-0 flex-1">
+              <div class="flex items-center space-x-2">
+                <h4 class="text-sm font-semibold text-slate-800 truncate" title="${escapeHtml(item.file.name)}">${escapeHtml(item.file.name)}</h4>
+                ${statusBadge}
+              </div>
+              <div class="text-xs text-slate-400 flex flex-wrap items-center gap-x-3 gap-y-1">
+                <span>原图: ${formatBytes(item.originalSize)}</span>
+                <span>分辨率: ${item.width} × ${item.height} px</span>
+              </div>
+              ${buildExifChips(item)}
+              ${resultInfo}
+            </div>
+          </div>
+
+          <div class="flex items-center space-x-1 self-end sm:self-center">
+            ${downloadBtn}
+            <button onclick="removeFile('${item.id}')" class="item-action-btn p-2 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition-colors" title="移除">
+              <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16"></path>
+              </svg>
+            </button>
+          </div>
+        </div>
+      `;
+    }
+
+    // 仅更新单条卡片，避免每次状态变化都重绘整个列表
+    function updateItemRow(item) {
+      const rowHtml = buildItemHtml(item).trim();
+      const existing = imageList.querySelector(`[data-item-id="${item.id}"]`);
+      if (!existing) {
+        imageList.insertAdjacentHTML('beforeend', rowHtml);
+        return;
+      }
+      const tpl = document.createElement('template');
+      tpl.innerHTML = rowHtml;
+      const next = tpl.content.firstElementChild;
+      if (next) existing.replaceWith(next);
+    }
+
+    // 同步空状态、统计栏可见性与按钮可用状态
+    function syncListState() {
+      const isEmpty = state.files.length === 0;
+      emptyState.classList.toggle('hidden', !isEmpty);
+      statsContainer.classList.toggle('hidden', isEmpty);
+      imageList.classList.toggle('is-processing', state.isProcessing);
+
+      startCompressBtn.disabled = isEmpty || state.isProcessing;
+      clearAllBtn.disabled = isEmpty || state.isProcessing;
+      threadSelect.disabled = state.isProcessing;
+
+      const hasDone = state.files.some(f => f.status === 'done');
+      batchDownloadZipBtn.classList.toggle('hidden', !hasDone);
+      batchDownloadZipBtn.disabled = state.isProcessing;
+
+      if (isEmpty) {
+        compressBtnText.textContent = '开始批量压缩';
+        imageList.innerHTML = '';
+      }
     }
 
     // 更新统计栏信息
@@ -1291,12 +1405,13 @@
     // 移除单个文件
     window.removeFile = function(id) {
       if (state.isProcessing) return;
-      const target = state.files.find(f => f.id === id);
-      if (target) {
-        URL.revokeObjectURL(target.previewUrl);
-      }
-      state.files = state.files.filter(f => f.id !== id);
-      renderImageList();
+      const index = state.files.findIndex(f => f.id === id);
+      if (index === -1) return;
+      const [target] = state.files.splice(index, 1);
+      URL.revokeObjectURL(target.previewUrl);
+      const row = imageList.querySelector(`[data-item-id="${id}"]`);
+      if (row) row.remove();
+      syncListState();
       updateStats();
     };
 
@@ -1305,7 +1420,7 @@
       if (state.isProcessing || state.files.length === 0) return;
       state.files.forEach(f => URL.revokeObjectURL(f.previewUrl));
       state.files = [];
-      renderImageList();
+      syncListState();
       updateStats();
       showToast('已清空所有待处理图片', 'info');
     });
@@ -1584,13 +1699,9 @@
       if (state.files.length === 0 || state.isProcessing) return;
 
       state.isProcessing = true;
-      startCompressBtn.disabled = true;
-      clearAllBtn.disabled = true;
-      batchDownloadZipBtn.disabled = true;
-      threadSelect.disabled = true;
+      syncListState();
       compressBtnText.textContent = '正在压缩处理...';
       globalProgressCard.classList.remove('hidden');
-      renderImageList();
 
       const total = state.files.length;
       const startedAt = performance.now();
@@ -1621,7 +1732,7 @@
       const processOne = async (item) => {
         activeNames.set(item.id, item.file.name);
         item.status = 'processing';
-        renderImageList();
+        updateItemRow(item);
         updateProgress();
 
         try {
@@ -1642,7 +1753,7 @@
           completed++;
         }
 
-        renderImageList();
+        updateItemRow(item);
         updateStats();
         updateProgress();
       };
@@ -1672,10 +1783,8 @@
         }
       } finally {
         state.isProcessing = false;
-        startCompressBtn.disabled = false;
-        threadSelect.disabled = false;
         compressBtnText.textContent = '重新批量压缩';
-        renderImageList();
+        syncListState();
         updateStats();
       }
     });
