@@ -221,7 +221,25 @@
           </p>
         </div>
 
-        <!-- 5. 重命名选项 -->
+        <!-- 5. 性能选项（多线程） -->
+        <div class="space-y-2 pt-2 border-t border-slate-100">
+          <div class="flex items-center justify-between gap-3">
+            <label for="thread-select" class="text-sm font-medium text-slate-700">并行处理线程</label>
+            <select id="thread-select" class="text-sm px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl focus:ring-2 focus:ring-brand-500/20 focus:border-brand-500 outline-none cursor-pointer">
+              <option value="auto" selected>自动（推荐）</option>
+              <option value="1">1 线程（顺序）</option>
+              <option value="2">2 线程</option>
+              <option value="4">4 线程</option>
+              <option value="8">8 线程</option>
+              <option value="16">16 线程</option>
+              <option value="32">32 线程</option>
+              <option value="64">64 线程</option>
+            </select>
+          </div>
+          <p class="text-xs text-slate-400 leading-relaxed" id="thread-hint">检测中...</p>
+        </div>
+
+        <!-- 6. 重命名选项 -->
         <div class="space-y-2 pt-2 border-t border-slate-100">
           <label class="text-sm font-medium text-slate-700 block">文件名后缀规则</label>
           <div class="flex items-center space-x-2">
@@ -350,6 +368,43 @@
 
   <!-- 现代化 Toast 消息容器 -->
   <div id="toast-container" class="fixed top-5 right-5 z-50 flex flex-col space-y-2 pointer-events-none max-w-sm w-full"></div>
+
+  <!-- 图片处理 Worker 源码（type 非 javascript，不会作为页面脚本执行；由主线程通过 Blob URL 启动多线程 Worker） -->
+  <script id="image-worker-src" type="text/js-worker">
+    // 运行在独立线程：解码 -> 缩放绘制 -> 重编码（OffscreenCanvas）
+    let workCanvas = null;
+
+    self.onmessage = async (event) => {
+      const { id, blob, mime, width, height, quality } = event.data || {};
+      try {
+        // 按 EXIF 方向解码（现代浏览器默认即 from-image），与主线程 <img> 渲染结果一致
+        let bitmap;
+        try {
+          bitmap = await createImageBitmap(blob, { imageOrientation: 'from-image' });
+        } catch (optErr) {
+          bitmap = await createImageBitmap(blob);
+        }
+
+        if (!workCanvas) workCanvas = new OffscreenCanvas(width, height);
+        workCanvas.width = width;
+        workCanvas.height = height;
+        const ctx = workCanvas.getContext('2d');
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
+        ctx.clearRect(0, 0, width, height);
+        ctx.drawImage(bitmap, 0, 0, width, height);
+        if (typeof bitmap.close === 'function') bitmap.close();
+
+        const options = { type: mime };
+        if (mime === 'image/jpeg' || mime === 'image/webp') options.quality = quality;
+        const outBlob = await workCanvas.convertToBlob(options);
+
+        self.postMessage({ id, ok: true, blob: outBlob, size: outBlob.size });
+      } catch (err) {
+        self.postMessage({ id, ok: false, error: String((err && err.message) || err) });
+      }
+    };
+  </script>
 
   <!-- JavaScript 核心逻辑 -->
   <script>
@@ -701,6 +756,163 @@
       return { fromFile, embed };
     })();
 
+    /* ============================================================
+     * 多线程任务调度：Web Worker + OffscreenCanvas 线程池
+     * - 每个 Worker 在独立线程完成 解码 -> 缩放 -> 重编码，互不阻塞
+     * - 元数据写入仍在主线程完成（纯字节操作，开销极小）
+     * - 浏览器不支持时自动回退主线程处理
+     * ============================================================ */
+    class ImageWorkerPool {
+      constructor() {
+        this.workers = [];
+        this.idle = [];
+        this.queue = [];
+        this.jobs = new Map();
+        this.seq = 0;
+        this.workerUrl = null;
+        this.maxWorkers = 0;
+      }
+
+      static get MAX_THREADS() { return 64; }
+
+      static get cores() {
+        const c = (typeof navigator !== 'undefined' && navigator.hardwareConcurrency) || 4;
+        return Math.max(1, Math.min(ImageWorkerPool.MAX_THREADS, c));
+      }
+
+      static isSupported() {
+        return typeof Worker !== 'undefined'
+          && typeof OffscreenCanvas !== 'undefined'
+          && typeof createImageBitmap !== 'undefined'
+          && typeof Blob !== 'undefined'
+          && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function';
+      }
+
+      // 将界面设置解析为实际并行线程数（支持 1 ~ 64 线程）
+      static resolveThreads(setting) {
+        if (!ImageWorkerPool.isSupported()) return 1;
+        const MAX = ImageWorkerPool.MAX_THREADS;
+        if (setting === 'auto') return Math.max(1, Math.min(ImageWorkerPool.cores, 16));
+        const n = parseInt(setting, 10);
+        return Math.max(1, Math.min(isFinite(n) ? n : 1, MAX));
+      }
+
+      // 调整线程池大小，返回最终并行线程数（0 表示环境不支持，走主线程）
+      configure(setting) {
+        if (!ImageWorkerPool.isSupported()) {
+          this.maxWorkers = 0;
+          return 0;
+        }
+        this.maxWorkers = ImageWorkerPool.resolveThreads(setting);
+        // 缩容时优先关闭空闲 Worker；仍在忙碌的会在任务结束后自动退役
+        while (this.workers.length > this.maxWorkers && this.idle.length > 0) {
+          const w = this.idle.pop();
+          w.terminate();
+          this.workers = this.workers.filter(x => x !== w);
+        }
+        this._pump();
+        return this.maxWorkers;
+      }
+
+      _spawn() {
+        if (!this.workerUrl) {
+          const src = document.getElementById('image-worker-src').textContent;
+          this.workerUrl = URL.createObjectURL(new Blob([src], { type: 'text/javascript' }));
+        }
+        const worker = new Worker(this.workerUrl);
+        worker.onmessage = (e) => this._onMessage(worker, e);
+        worker.onerror = (e) => this._onWorkerError(worker, e);
+        this.workers.push(worker);
+        return worker;
+      }
+
+      _onMessage(worker, e) {
+        const data = e.data || {};
+        const job = this.jobs.get(data.id);
+        worker._currentJobId = null;
+        if (job) {
+          this.jobs.delete(data.id);
+          if (data.ok && data.blob) job.resolve({ blob: data.blob, size: data.size });
+          else job.reject(new Error(data.error || 'Worker 处理失败'));
+        }
+        this._release(worker);
+      }
+
+      _onWorkerError(worker, e) {
+        // Worker 崩溃或被终止：让当前任务失败（由上层回退主线程），并淘汰该 Worker
+        const jobId = worker._currentJobId;
+        worker.terminate();
+        this.workers = this.workers.filter(w => w !== worker);
+        this.idle = this.idle.filter(w => w !== worker);
+        if (jobId != null && this.jobs.has(jobId)) {
+          const job = this.jobs.get(jobId);
+          this.jobs.delete(jobId);
+          job.reject(new Error((e && e.message) || 'Worker 运行异常'));
+        }
+        this._pump();
+      }
+
+      _release(worker) {
+        if (!this.workers.includes(worker)) return;
+        if (this.workers.length > this.maxWorkers) {
+          // 线程池已缩容：退役多余 Worker
+          worker.terminate();
+          this.workers = this.workers.filter(w => w !== worker);
+          this.idle = this.idle.filter(w => w !== worker);
+        } else if (!this.idle.includes(worker)) {
+          this.idle.push(worker);
+        }
+        this._pump();
+      }
+
+      _pump() {
+        while (this.queue.length > 0 && this.maxWorkers > 0 && (this.idle.length > 0 || this.workers.length < this.maxWorkers)) {
+          const worker = this.idle.pop() || this._spawn();
+          const task = this.queue.shift();
+          this.jobs.set(task.id, { resolve: task.resolve, reject: task.reject });
+          worker._currentJobId = task.id;
+          try {
+            worker.postMessage({
+              id: task.id,
+              blob: task.blob,
+              mime: task.mime,
+              width: task.width,
+              height: task.height,
+              quality: task.quality
+            });
+          } catch (postErr) {
+            this.jobs.delete(task.id);
+            worker._currentJobId = null;
+            task.reject(postErr);
+            this._release(worker);
+          }
+        }
+      }
+
+      run(task) {
+        return new Promise((resolve, reject) => {
+          const id = ++this.seq;
+          this.queue.push({ id, blob: task.blob, mime: task.mime, width: task.width, height: task.height, quality: task.quality, resolve, reject });
+          this._pump();
+        });
+      }
+
+      dispose() {
+        this.queue.forEach((t) => t.reject(new Error('任务已取消')));
+        this.queue = [];
+        this.jobs.forEach((j) => j.reject(new Error('任务已取消')));
+        this.jobs.clear();
+        this.workers.forEach((w) => w.terminate());
+        this.workers = [];
+        this.idle = [];
+        if (this.workerUrl) {
+          URL.revokeObjectURL(this.workerUrl);
+          this.workerUrl = null;
+        }
+      }
+    }
+    const workerPool = new ImageWorkerPool();
+
     // 状态管理
     const state = {
       files: [], // { id, file, originalSize, width, height, previewUrl, compressedBlob, compressedSize, compressedWidth, compressedHeight, status: 'pending'|'processing'|'done'|'error' }
@@ -713,6 +925,7 @@
       format: 'original',
       suffix: '_min',
       keepExif: true,
+      threads: 'auto', // 'auto' | '1' | '2' | '4' | '8'
       isProcessing: false
     };
 
@@ -749,6 +962,8 @@
     const scaleValBadge = document.getElementById('scale-val-badge');
     const formatSelect = document.getElementById('format-select');
     const keepExifInput = document.getElementById('keep-exif');
+    const threadSelect = document.getElementById('thread-select');
+    const threadHint = document.getElementById('thread-hint');
     const fileSuffixInput = document.getElementById('file-suffix');
     const filenamePreview = document.getElementById('filename-preview');
 
@@ -1166,6 +1381,31 @@
       state.keepExif = e.target.checked;
     });
 
+    // 线程数提示与切换
+    function updateThreadHint() {
+      if (!ImageWorkerPool.isSupported()) {
+        threadHint.textContent = '当前浏览器不支持 Web Worker / OffscreenCanvas，将自动使用主线程顺序处理。';
+        return;
+      }
+      const cores = ImageWorkerPool.cores;
+      const resolved = ImageWorkerPool.resolveThreads(state.threads);
+      const scope = state.threads === 'auto'
+        ? `已检测到 ${cores} 个逻辑核心，本次将并行 ${resolved} 个线程。`
+        : `本次将并行 ${resolved} 个线程。`;
+      let warn = '';
+      if (resolved > cores) {
+        warn = ` 注意：所选线程数超过逻辑核心数（${cores} 核），实际并行计算单元仍受 CPU 核心数限制，超额 Worker 只会排队并增加内存占用。`;
+      }
+      threadHint.textContent = `基于 Web Worker + OffscreenCanvas 在后台线程并行完成解码、缩放与重编码，处理时界面保持流畅。${scope}${warn}`;
+      threadHint.classList.toggle('text-amber-600', resolved > cores);
+      threadHint.classList.toggle('text-slate-400', resolved <= cores);
+    }
+
+    threadSelect.addEventListener('change', (e) => {
+      state.threads = e.target.value;
+      updateThreadHint();
+    });
+
     fileSuffixInput.addEventListener('input', (e) => {
       state.suffix = e.target.value;
       updateFilenamePreview();
@@ -1202,6 +1442,10 @@
       keepExifInput.checked = true;
       state.keepExif = true;
 
+      threadSelect.value = 'auto';
+      state.threads = 'auto';
+      updateThreadHint();
+
       fileSuffixInput.value = '_min';
       state.suffix = '_min';
 
@@ -1209,42 +1453,61 @@
       showToast('配置已恢复默认', 'info');
     });
 
-    // 核心压缩单张图片函数
-    function compressImage(item) {
+    // 计算目标尺寸（主线程与 Worker 路径共用同一逻辑）
+    function calcTargetSize(natWidth, natHeight) {
+      let targetWidth = natWidth;
+      let targetHeight = natHeight;
+
+      if (state.mode === 'scale') {
+        targetWidth = Math.max(1, Math.round(natWidth * state.scale));
+        targetHeight = Math.max(1, Math.round(natHeight * state.scale));
+      } else if (state.mode === 'custom') {
+        const inputW = parseInt(customWidthInput.value, 10);
+        const inputH = parseInt(customHeightInput.value, 10);
+        const keepRatio = keepRatioInput.checked;
+
+        if (inputW && inputH) {
+          if (keepRatio) {
+            const ratio = Math.min(inputW / natWidth, inputH / natHeight);
+            targetWidth = Math.max(1, Math.round(natWidth * ratio));
+            targetHeight = Math.max(1, Math.round(natHeight * ratio));
+          } else {
+            targetWidth = inputW;
+            targetHeight = inputH;
+          }
+        } else if (inputW && !inputH) {
+          targetWidth = inputW;
+          targetHeight = keepRatio ? Math.max(1, Math.round(natHeight * (inputW / natWidth))) : natHeight;
+        } else if (!inputW && inputH) {
+          targetHeight = inputH;
+          targetWidth = keepRatio ? Math.max(1, Math.round(natWidth * (inputH / natHeight))) : natWidth;
+        }
+      }
+
+      return { width: targetWidth, height: targetHeight };
+    }
+
+    // 决定输出类型
+    function resolveOutputMime(item) {
+      let outputMime = item.file.type || 'image/jpeg';
+      if (state.format !== 'original') {
+        outputMime = state.format;
+      } else if (!outputMime.startsWith('image/')) {
+        outputMime = 'image/jpeg';
+      }
+      return outputMime;
+    }
+
+    // 主线程压缩（回退路径：浏览器不支持 OffscreenCanvas / Worker，或单个任务在 Worker 中失败时使用）
+    function compressImageOnMainThread(item, outputMime) {
       return new Promise((resolve, reject) => {
         const img = new Image();
         img.crossOrigin = 'anonymous';
 
         img.onload = () => {
-          let targetWidth = img.naturalWidth;
-          let targetHeight = img.naturalHeight;
-
-          // 计算尺寸
-          if (state.mode === 'scale') {
-            targetWidth = Math.max(1, Math.round(img.naturalWidth * state.scale));
-            targetHeight = Math.max(1, Math.round(img.naturalHeight * state.scale));
-          } else if (state.mode === 'custom') {
-            const inputW = parseInt(customWidthInput.value, 10);
-            const inputH = parseInt(customHeightInput.value, 10);
-            const keepRatio = keepRatioInput.checked;
-
-            if (inputW && inputH) {
-              if (keepRatio) {
-                const ratio = Math.min(inputW / img.naturalWidth, inputH / img.naturalHeight);
-                targetWidth = Math.max(1, Math.round(img.naturalWidth * ratio));
-                targetHeight = Math.max(1, Math.round(img.naturalHeight * ratio));
-              } else {
-                targetWidth = inputW;
-                targetHeight = inputH;
-              }
-            } else if (inputW && !inputH) {
-              targetWidth = inputW;
-              targetHeight = keepRatio ? Math.max(1, Math.round(img.naturalHeight * (inputW / img.naturalWidth))) : img.naturalHeight;
-            } else if (!inputW && inputH) {
-              targetHeight = inputH;
-              targetWidth = keepRatio ? Math.max(1, Math.round(img.naturalWidth * (inputH / img.naturalHeight))) : img.naturalWidth;
-            }
-          }
+          const natWidth = img.naturalWidth || item.width;
+          const natHeight = img.naturalHeight || item.height;
+          const { width: targetWidth, height: targetHeight } = calcTargetSize(natWidth, natHeight);
 
           const canvas = document.createElement('canvas');
           canvas.width = targetWidth;
@@ -1258,43 +1521,65 @@
           // 绘制图片
           ctx.drawImage(img, 0, 0, targetWidth, targetHeight);
 
-          // 决定输出类型
-          let outputMime = item.file.type || 'image/jpeg';
-          if (state.format !== 'original') {
-            outputMime = state.format;
-          } else if (!outputMime.startsWith('image/')) {
-            outputMime = 'image/jpeg';
-          }
-
-          canvas.toBlob(async (blob) => {
+          canvas.toBlob((blob) => {
             if (!blob) {
               reject(new Error('图片转换 Blob 失败'));
               return;
             }
-            let finalBlob = blob;
-            let metaPreserved = false;
-            // 按需将原图 EXIF / GPS 元数据写回输出文件
-            if (state.keepExif && item.meta && item.meta.hasExif) {
-              const embedded = await ExifMeta.embed(blob, item.meta, targetWidth, targetHeight);
-              finalBlob = embedded.blob;
-              metaPreserved = embedded.preserved;
-            }
-            resolve({
-              blob: finalBlob,
-              size: finalBlob.size,
-              width: targetWidth,
-              height: targetHeight,
-              metaPreserved
-            });
+            resolve({ blob, size: blob.size, width: targetWidth, height: targetHeight });
           }, outputMime, state.quality);
         };
 
-        img.onerror = (err) => reject(err);
+        img.onerror = () => reject(new Error('图片解码失败'));
         img.src = item.previewUrl;
       });
     }
 
-    // 批量压缩执行
+    // 写入 EXIF / GPS 元数据并汇总结果
+    async function finalizeResult(item, blob, targetWidth, targetHeight) {
+      let finalBlob = blob;
+      let metaPreserved = false;
+      // 按需将原图 EXIF / GPS 元数据写回输出文件
+      if (state.keepExif && item.meta && item.meta.hasExif) {
+        const embedded = await ExifMeta.embed(blob, item.meta, targetWidth, targetHeight);
+        finalBlob = embedded.blob;
+        metaPreserved = embedded.preserved;
+      }
+      return {
+        blob: finalBlob,
+        size: finalBlob.size,
+        width: targetWidth,
+        height: targetHeight,
+        metaPreserved
+      };
+    }
+
+    // 处理单张图片：优先由 Worker 线程池并行处理，失败自动回退主线程
+    async function processImage(item, poolThreads) {
+      const outputMime = resolveOutputMime(item);
+      const hasDims = item.width > 0 && item.height > 0;
+
+      if (poolThreads > 0 && hasDims && ImageWorkerPool.isSupported()) {
+        const { width: targetWidth, height: targetHeight } = calcTargetSize(item.width, item.height);
+        try {
+          const res = await workerPool.run({
+            blob: item.file,
+            mime: outputMime,
+            width: targetWidth,
+            height: targetHeight,
+            quality: state.quality
+          });
+          return await finalizeResult(item, res.blob, targetWidth, targetHeight);
+        } catch (workerErr) {
+          console.warn('Worker 处理失败，回退主线程:', workerErr);
+        }
+      }
+
+      const res = await compressImageOnMainThread(item, outputMime);
+      return await finalizeResult(item, res.blob, res.width, res.height);
+    }
+
+    // 批量压缩执行（多线程流水线调度）
     startCompressBtn.addEventListener('click', async () => {
       if (state.files.length === 0 || state.isProcessing) return;
 
@@ -1302,53 +1587,93 @@
       startCompressBtn.disabled = true;
       clearAllBtn.disabled = true;
       batchDownloadZipBtn.disabled = true;
+      threadSelect.disabled = true;
       compressBtnText.textContent = '正在压缩处理...';
       globalProgressCard.classList.remove('hidden');
       renderImageList();
 
       const total = state.files.length;
+      const startedAt = performance.now();
       let completed = 0;
+      let succeeded = 0;
+      let failed = 0;
 
-      try {
-        for (let i = 0; i < total; i++) {
-          const item = state.files[i];
-          item.status = 'processing';
-          renderImageList();
+      // 按当前设置初始化 / 调整线程池
+      const poolThreads = workerPool.configure(state.threads);
+      const useThreads = poolThreads > 0;
+      const parallelism = useThreads ? Math.min(poolThreads, total) : 1;
+      const activeNames = new Map();
 
-          globalProgressStatus.textContent = `正在处理: ${item.file.name} (${i + 1}/${total})`;
-          globalProgressPercent.textContent = `${Math.round(((i) / total) * 100)}%`;
-          globalProgressBar.style.width = `${Math.round(((i) / total) * 100)}%`;
+      const updateProgress = () => {
+        const pct = total ? Math.round((completed / total) * 100) : 0;
+        globalProgressPercent.textContent = `${pct}%`;
+        globalProgressBar.style.width = `${pct}%`;
+        if (completed >= total) {
+          globalProgressStatus.textContent = `已完成全部 ${total} 张图片的压缩！`;
+          return;
+        }
+        const names = Array.from(activeNames.values());
+        const label = names.length > 1 ? `${names[0]} 等 ${names.length} 张` : (names[0] || '');
+        const suffix = useThreads ? ` · 并行 ${parallelism} 线程` : '';
+        globalProgressStatus.textContent = `正在处理: ${label} (${completed}/${total})${suffix}`;
+      };
 
-          try {
-            const result = await compressImage(item);
-            item.compressedBlob = result.blob;
-            item.compressedSize = result.size;
-            item.compressedWidth = result.width;
-            item.compressedHeight = result.height;
-            item.metaPreserved = !!result.metaPreserved;
-            item.status = 'done';
-          } catch (error) {
-            console.error(error);
-            item.status = 'error';
-          }
+      const processOne = async (item) => {
+        activeNames.set(item.id, item.file.name);
+        item.status = 'processing';
+        renderImageList();
+        updateProgress();
 
+        try {
+          const result = await processImage(item, poolThreads);
+          item.compressedBlob = result.blob;
+          item.compressedSize = result.size;
+          item.compressedWidth = result.width;
+          item.compressedHeight = result.height;
+          item.metaPreserved = !!result.metaPreserved;
+          item.status = 'done';
+          succeeded++;
+        } catch (error) {
+          console.error(error);
+          item.status = 'error';
+          failed++;
+        } finally {
+          activeNames.delete(item.id);
           completed++;
-          renderImageList();
-          updateStats();
         }
 
-        globalProgressPercent.textContent = '100%';
-        globalProgressBar.style.width = '100%';
-        globalProgressStatus.textContent = `已完成全部 ${total} 张图片的压缩！`;
+        renderImageList();
+        updateStats();
+        updateProgress();
+      };
 
+      try {
+        // 以「并行线程数」为车道并发领取任务，每个车道串行处理自己的子队列
+        let cursor = 0;
+        const lane = async () => {
+          while (cursor < total) {
+            const item = state.files[cursor++];
+            await processOne(item);
+          }
+        };
+        await Promise.all(Array.from({ length: parallelism }, lane));
+
+        updateProgress();
         setTimeout(() => {
           globalProgressCard.classList.add('hidden');
         }, 2500);
 
-        showToast('所有图片压缩完成！', 'success');
+        const elapsed = ((performance.now() - startedAt) / 1000).toFixed(1);
+        const modeLabel = useThreads ? `并行 ${parallelism} 线程` : '主线程顺序';
+        if (failed > 0) {
+          showToast(`压缩完成：成功 ${succeeded} 张，失败 ${failed} 张（${modeLabel}，${elapsed}s）`, 'warning');
+        } else {
+          showToast(`全部 ${total} 张图片压缩完成！${modeLabel}，用时 ${elapsed}s`, 'success');
+        }
       } finally {
         state.isProcessing = false;
         startCompressBtn.disabled = false;
+        threadSelect.disabled = false;
         compressBtnText.textContent = '重新批量压缩';
         renderImageList();
         updateStats();
@@ -1425,6 +1750,7 @@
 
     // 初始化
     updateFilenamePreview();
+    updateThreadHint();
   </script>
 </body>
 </html>
